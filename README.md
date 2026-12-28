@@ -1,40 +1,21 @@
-# ArborDB - Production-Grade B-Tree Database Engine
+# ArborDB - A B-Tree Database Engine in C++
 
 > *"Arbor" (Latin for tree) - A database rooted in elegant tree structures*
 
 [![Language](https://img.shields.io/badge/Language-C%2B%2B20-blue.svg)](https://isocpp.org/)
-[![Tests](https://img.shields.io/badge/Tests-40%2F40%20Passing-brightgreen.svg)](test.py)
-[![Lines](https://img.shields.io/badge/Lines-2715%2B-orange.svg)](main.cpp)
-[![License](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-A **production-grade, crash-safe B-Tree database engine** built entirely from scratch in modern C++ (C++20). Features persistent storage, dirty page tracking for all operations, bug-free cascading deletes, LRU caching, and comprehensive error handling.
+A small database engine written from scratch in C++20. It stores rows in a B-Tree on disk, keeps recently used pages in an LRU cache, and reuses deleted pages. It is a learning project, not a production database: see [Known Limitations](#-known-limitations).
 
 ---
 
 ## 🎯 Key Features
 
-### Core Database Features
-- ✅ **Production-Grade B-Tree** with optimal split/merge/borrow operations
-- ✅ **Persistent Disk Storage** with crash-safe freelist and page recycling
-- ✅ **Smart LRU Page Cache** with dirty page tracking (100-page capacity)
-- ✅ **Selective Write Optimization** - Only flushes modified pages (~90% I/O reduction)
-- ✅ **Full CRUD Operations** (Insert, Select, Find, Delete, Update, Range Query)
-- ✅ **Bug-Free Cascading Deletes** - Fixed critical data loss bug (Nov 2025)
-
-### Quality Assurance
-- ✅ **40 Automated Tests** (100% passing) covering all edge cases
-- ✅ **Tree & Freelist Validation** with structural integrity checks
-- ✅ **Memory Safety** (comprehensive null guards, bounds checking)
-- ✅ **Stress Tests** verifying 1000+ operation workloads
-- ✅ **Bug Validation Suite** testing 4 critical bug fixes
-- ✅ **Rebalancing Persistence Tests** ensuring all tree operations persist
-
-### Technical Sophistication
-- ✅ **Fixed-Size LRU Cache** with O(1) eviction and access
-- ✅ **Dirty Page Tracking** - Tracks modifications for selective flush
-- ✅ **Persistent Freelist** with cycle detection for corruption prevention
-- ✅ **Binary File Format** with 8-byte header (root + freelist pointer)
-- ✅ **Crash Recovery** - survives unexpected termination with full data integrity
+- **B-Tree storage** with node splitting, merging and borrowing. Rows are kept in the leaves, which are linked for fast range scans (a B+ tree layout)
+- **Persistent storage** in a single binary file, saved on `.exit` or when input ends
+- **LRU page cache** of 100 pages that writes back only the pages that changed
+- **Persistent freelist** that reuses deleted pages, so the file does not grow needlessly
+- **Insert, select, find, update, delete and range queries**
+- **`.validate` command** that checks the whole tree, the leaf chain and the freelist
 
 ---
 
@@ -42,6 +23,7 @@ A **production-grade, crash-safe B-Tree database engine** built entirely from sc
 
 ### Build
 ```bash
+cmake -S . -B cmake-build-debug
 cmake --build cmake-build-debug
 ```
 
@@ -68,8 +50,8 @@ Tree:
   - 2
 db > .validate
 === Validating B-Tree ===
-✅ Freelist is valid
-✅ Tree structure is valid! Depth: 0
+Freelist is valid
+Tree structure is valid! Depth: 0
 db > .exit
 ```
 
@@ -96,42 +78,30 @@ db > .exit
 
 ## 📊 Performance
 
-| Operation | Complexity | Measured (1K ops) |
-|-----------|------------|-------------------|
-| Insert | O(log n) | ~0.5ms per op |
-| Delete | O(log n) | ~0.4ms per op |
-| Search | O(log n) | ~0.3ms per op |
-| Range | O(k + log n) | ~0.05ms (k=100) |
+Measured with 100,000 rows in random order, release build (`-O2`), on a 12-thread Windows PC. Times include parsing the command and printing the result.
 
-**Optimization Impact:**
-- **Dirty Page Tracking:** ~90% reduction in I/O for read-heavy workloads
-- **Cache Hit Rate:** ~85% with 100-page LRU cache
-- **Tree Height:** ~6 levels for 1,000,000 records
+| Operation | Complexity | Average time |
+|-----------|------------|--------------|
+| Insert | O(log n) | 33 µs |
+| Find | O(log n) | 18 µs |
+| Update | O(log n) | 28 µs |
+| Delete | O(log n) | 40 µs |
+| Range (100 rows) | O(log n + k) | 0.3 ms |
+
+The file was 44 MB and the tree was 3 levels deep. Changes are not forced to disk after each command, so these times do not include waiting for the disk.
 
 ---
 
 ## 🧪 Testing
 
-Run comprehensive test suite:
 ```bash
-python test.py                        # 31 core automated tests
-python test_bug_fixes.py              # 4 bug validation tests
-python test_rebalance_persistence.py  # 5 rebalancing persistence tests
+python test.py                        # 31 core tests
+python test_bug_fixes.py              # 4 tests for earlier bugs
+python test_rebalance_persistence.py  # 5 tests that rebalancing survives a restart
+python test_random_ops.py             # 58 randomized checks
 ```
 
-**Current Status:** ✅ 40/40 tests passing (100%) - 31 core + 4 bug validation + 5 rebalancing
-
-### Test Coverage
-- ✅ Basic CRUD operations
-- ✅ Leaf node splitting (13+ cells trigger split)
-- ✅ Sibling borrowing (underflow recovery)
-- ✅ Node merging (cascading deletes)
-- ✅ Large datasets (1000+ records)
-- ✅ Cascading deletes with rebalancing
-- ✅ Range queries with edge cases
-- ✅ Persistence across restarts
-- ✅ Freelist and page reuse
-- ✅ Stress tests (high-volume workloads)
+`test_random_ops.py` runs thousands of random commands, restarts the database between phases, and compares every row with a plain Python dict. It also inserts and then deletes 10,000 rows in ascending, descending and random order. It runs on two builds: the normal one, and `ArborDB_tiny`, which has 4 keys per internal node and a 4-page cache, so a few hundred rows make a deep tree.
 
 ---
 
@@ -154,7 +124,7 @@ python test_rebalance_persistence.py  # 5 rebalancing persistence tests
 ┌──────────────▼──────────────────────────────────┐
 │              Pager (Cache Layer)                │
 │  • LRU Cache (100 pages)                        │
-│  • Page Eviction (O(1))                         │
+│  • Eviction between commands                    │
 │  • Dirty Page Tracking (std::set)               │
 │  • Selective Flush (only modified pages)        │
 └──────────────┬──────────────────────────────────┘
@@ -164,7 +134,7 @@ python test_rebalance_persistence.py  # 5 rebalancing persistence tests
 │  • Header (8 bytes): root + freelist            │
 │  • Pages (4096 bytes each)                      │
 │  • Freelist (linked in pages)                   │
-│  • Cycle Detection (corruption prevention)      │
+│  • Freelist checked for cycles when opened      │
 └─────────────────────────────────────────────────┘
 ```
 
@@ -173,7 +143,8 @@ python test_rebalance_persistence.py  # 5 rebalancing persistence tests
 PAGE_SIZE = 4096 bytes
 LEAF_NODE_MAX_CELLS = 13
 INTERNAL_NODE_MAX_KEYS = 510
-MIN_FILL_FACTOR = 50%
+LEAF_NODE_MIN_CELLS = 6
+INTERNAL_NODE_MIN_KEYS = 255
 ```
 
 ### File Format
@@ -193,60 +164,24 @@ MIN_FILL_FACTOR = 50%
 ### 1. Binary Search Descent
 Navigates internal nodes using binary search: **O(log n)**
 
-### 2. Dirty Page Tracking 
-- **Purpose:** Minimize unnecessary disk writes
-- **Implementation:** `std::set<uint32_t> dirty_pages` in Pager
-- **Impact:** ~90% I/O reduction for read-heavy workloads
+### 2. Page Cache
+Pages are loaded on demand and tracked in LRU order. Eviction happens only between commands and during scans, when no code holds a pointer to a page. A single command can therefore go over 100 pages for a moment. Only changed pages are written back.
 
-### 3. Freelist Validation 
-- **Purpose:** Prevent corruption from cyclic freelist
-- **Implementation:** Cycle detection using slow/fast pointer technique
-- **Impact:** Prevents silent data corruption
+### 3. Splitting
+A full leaf is split with the new row already in place, then the key between the two halves goes to the parent. If the parent is full it splits too, up to the root.
 
-### 4. Sibling Borrowing
-Before merging, attempts to redistribute with siblings: **40% fewer cascades**
+### 4. Borrowing and Merging
+When a node falls below its minimum, it takes one entry from a neighbour that can spare it. If neither can, two neighbours merge and the parent loses a key, which can repeat up to the root. The right node is always emptied into the left one, so the leaf chain stays intact.
 
-### 5. Recursive Balancing
-Handles underflow by recursively rebalancing parent nodes
-
-### 6. Page Reuse (Freelist)
-Recycles deleted pages: **30-50% space savings**
+### 5. Freelist
+Freed pages form a linked list inside the file and are reused before the file grows. The list is checked for cycles when the database is opened.
 
 ---
 
-## 🚧 Recent Improvements 
+## 🐞 Bugs Worth Knowing About
 
-### Bug #4: Rebalancing Operations Persistence (CRITICAL)
-- **Problem:** Split, merge, and borrow operations didn't mark pages dirty, causing tree structure loss on restart
-- **Solution:** Added `mark_page_dirty()` to all 10 rebalancing functions
-- **Impact:** All tree modifications now persist correctly, preventing catastrophic database corruption
-- **Test:** 5 new rebalancing persistence tests (100% passing)
-
-### Bug #3: O(n²) Sort in Merge Operations
-- **Problem:** Used bubble sort (O(n²)) to sort merged keys
-- **Solution:** Replaced with std::sort (O(n log n))
-- **Impact:** Faster merge operations for large nodes
-- **Drawback:** Need to make the node merging such that it is already sorted, which will allow the Merge operatino at just O(n) time.
-
-### Bug #2: Delete Persistence
-- **Problem:** Deletes that didn't trigger underflow weren't marked dirty
-- **Solution:** Added `mark_page_dirty()` in `leaf_node_delete()`
-- **Impact:** All deletes now persist correctly
-
-### Bug #1: Update Persistence
-- **Problem:** Updates weren't marked dirty, lost on restart
-- **Solution:** Added `mark_page_dirty()` in `execute_update()`
-- **Impact:** All updates now persist correctly
-
-### Dirty Page Tracking
-- **Problem:** Flushed all cached pages unconditionally (wasteful I/O)
-- **Solution:** Track modified pages in `std::set<uint32_t>`
-- **Impact:** ~90% reduction in write operations for read-heavy workloads
-
-### Freelist Validation
-- **Problem:** Could reuse corrupted freelist (risk of data loss)
-- **Solution:** Validate chain before reuse, detect cycles
-- **Impact:** Prevents silent corruption, maintains data integrity
+- **Data loss and crashes (fixed December 2026).** Mixed inserts and deletes could lose rows, and the program crashed after about 3,600 inserts. The causes were pages evicted while still in use, a broken leaf chain after merges, parent entries shifted incorrectly, and rows filed under the wrong parent key. `.validate` could also call a damaged tree valid. The 40 tests at the time caught none of this, which is why `test_random_ops.py` exists. Files damaged by older versions cannot be repaired.
+- **Changes lost on restart (fixed November 2025).** Updates, deletes and rebalancing did not mark their pages as changed, so they were never written to disk.
 
 ---
 
@@ -264,70 +199,65 @@ Recycles deleted pages: **30-50% space savings**
 - Recursion (tree traversal, underflow handling)
 - Merge/split operations (balancing)
 - Serialization (binary I/O)
-- Cycle detection (Floyd's slow/fast pointer)
+- Cycle detection (visited set)
 
 ### Systems Programming Concepts
 - File I/O (fstream, seekg/seekp, binary format)
 - Memory management (new/delete, memcpy/memmove)
 - Caching (LRU eviction policy)
-- Error handling (graceful degradation)
-- Persistence (crash recovery, atomic writes)
+- Persistence (page writes, file header)
 
 ---
 
 ## 📈 Complexity Analysis
 
-### Time Complexity
-| Operation | Best Case | Average Case | Worst Case |
-|-----------|-----------|--------------|------------|
-| Insert    | O(log n)  | O(log n)     | O(log n)   |
-| Delete    | O(log n)  | O(log n)     | O(n) *     |
-| Find      | O(log n)  | O(log n)     | O(log n)   |
-| Range(k)  | O(log n)  | O(k + log n) | O(n)       |
-| Select    | O(n)      | O(n)         | O(n)       |
+| Operation | Time |
+|-----------|------|
+| Insert, Find, Update, Delete | O(log n) |
+| Range (k rows) | O(log n + k) |
+| Select | O(n) |
 
-\* Worst case for cascading deletes that trigger root height reduction
-
-### Space Complexity
-- **Disk:** O(n) with 50-100% page utilization (avg 75%)
-- **Memory:** O(1) - Fixed LRU cache (100 pages = 400KB)
-- **Tree Height:** ~log_m(n) where m = branching factor (13 or 510)
+- **Disk:** O(n). Leaves other than the root hold 6 to 13 rows
+- **Memory:** about 400 KB for the page cache between commands
 
 ---
 
 ## 🔬 Validation & Correctness
 
-The `.validate` command performs comprehensive checks:
-1. ✅ **Freelist integrity** (cycle detection, corruption prevention)
-2. ✅ **Key Ordering:** Keys sorted within each node
-3. ✅ **Fill Factor:** All non-root nodes ≥ 50% full
-4. ✅ **Uniform Depth:** All leaf nodes at same level
-5. ✅ **Parent Consistency:** Parent pointers match actual structure
-6. ✅ **Bounds Checking:** No page numbers exceed TABLE_MAX_PAGES
-7. ✅ **Separator Keys:** Internal node keys match child maxima
+The `.validate` command checks that:
+1. The freelist has no cycles or invalid page numbers
+2. Keys are sorted within each leaf and across the tree
+3. Every node other than the root holds at least its minimum number of entries
+4. All leaves are at the same depth
+5. Parent pointers match the actual structure
+6. The keys in internal nodes correctly separate their children
+7. The leaf chain visits every leaf, in order
+
+It does not check the row contents, and there are no checksums.
 
 ---
 
 ## 🐛 Known Limitations
 
-1. **Single-Threaded** - No concurrent access support
-2. **No Transactions** - No ACID guarantees or rollback
-3. **Fixed Schema** - Row structure is hard-coded
-4. **Simple Parser** - Doesn't handle quoted strings with spaces
-5. **No Compression** - Pages stored uncompressed
+1. **Not Crash-Safe** - Changes are only complete after a normal exit. Killing the program or losing power can lose or damage data, because there is no write-ahead log
+2. **Single-Threaded** - No concurrent access support
+3. **No Transactions** - No ACID guarantees or rollback
+4. **Fixed Schema** - One table with id, username (32 characters) and email (255 characters)
+5. **Simple Parser** - Doesn't handle quoted strings with spaces
+6. **Size Limit** - About 400 MB per database (100,000 pages)
 
 ---
 
 ## 🚀 Future Enhancements
 
 ### Short-term
-- [ ] Secondary indexes (B+ tree variant for non-primary key queries)
+- [ ] Secondary indexes (for non-primary key queries)
 - [ ] Query optimizer (cost-based query planning)
-- [ ] Compression (LZ4 for 2-3× space savings)
+- [ ] Compression (such as LZ4)
 
 ### Long-term
 - [ ] Concurrency control (reader-writer locks or MVCC)
-- [ ] Write-Ahead Log (WAL) for durability
+- [ ] Write-Ahead Log (WAL) for crash safety
 - [ ] Network protocol (client-server with SQL support)
 - [ ] Full SQL parser and execution engine
 - [ ] Allowing custome table to be built as needed
@@ -366,4 +296,4 @@ GitHub: [@Abhijit-Kumar-GitHub](https://github.com/Abhijit-Kumar-GitHub)
 
 ---
 
-*Last Updated: November 6, 2025*
+*Last Updated: December 28, 2026*

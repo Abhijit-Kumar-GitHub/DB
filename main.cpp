@@ -1,13 +1,13 @@
 /**
  * main.cpp - B-Tree Database Implementation
  * 
- * A production-grade B-Tree database engine with persistent storage, LRU caching,
- * and crash-safe operations. Supports CRUD operations, range queries, and full
- * tree validation.
+ * A B-Tree database engine with persistent storage and LRU caching. Supports CRUD
+ * operations, range queries, and full tree validation. Changes are saved on a normal
+ * exit; there is no write-ahead log, so killing the process can lose or damage data.
  * 
  * KEY FEATURES:
  * - Persistent disk storage with 8-byte header (root + freelist pointer)
- * - LRU page cache (100 pages) with O(1) eviction
+ * - LRU page cache (100 pages), trimmed between commands (see pager_trim)
  * - Persistent freelist using linked list in freed pages
  * - Graceful error handling with nullptr propagation
  * - B-Tree balancing: split, merge, and sibling borrowing
@@ -141,8 +141,8 @@ uint64_t get_page_file_offset(uint32_t page_num) {
 }
 
 /**
- * Retrieves a page from disk or cache using LRU eviction policy.
- * Implements an LRU cache with fixed size (PAGER_CACHE_SIZE).
+ * Retrieves a page from the cache, loading it from disk if needed.
+ * The returned pointer stays valid until the next pager_trim().
  * Parameters:
  *   pager    - Pager containing the file and cache
  *   page_num - Page number to retrieve (0-indexed)
@@ -163,22 +163,8 @@ void* pager_get_page(Pager* pager, uint32_t page_num) {
         return pager->page_cache[page_num];
     }
 
-    // Cache miss: evict if full
-    if (pager->page_cache.size() >= PAGER_CACHE_SIZE) {
-        uint32_t lru_page_num = pager->lru_list.back();
-        void* lru_page_data = pager->page_cache[lru_page_num];
-        
-        // Flush only if dirty (optimization: avoid unnecessary writes)
-        if (pager->dirty_pages.count(lru_page_num)) {
-            pager_flush(pager, lru_page_num);
-            pager->dirty_pages.erase(lru_page_num);
-        }
-        
-        pager->lru_list.pop_back();
-        pager->lru_map.erase(lru_page_num);
-        delete[] static_cast<char*>(lru_page_data);
-        pager->page_cache.erase(lru_page_num);
-    }
+    // Cache miss. Nothing is evicted here: callers may still hold pointers to other
+    // pages, and freeing one of those would be a use-after-free. See pager_trim().
 
     // Load page from disk
     void* new_page = new char[PAGE_SIZE];
@@ -190,6 +176,7 @@ void* pager_get_page(Pager* pager, uint32_t page_num) {
         pager->file_stream.read(static_cast<char*>(new_page), PAGE_SIZE);
         if (pager->file_stream.fail()) {
             cout << "Error: Failed to read page " << page_num << " from file." << endl;
+            pager->file_stream.clear(); // Let later reads and writes still work
             delete[] static_cast<char*>(new_page);
             return nullptr;
         }
@@ -206,6 +193,30 @@ void* pager_get_page(Pager* pager, uint32_t page_num) {
         pager->num_pages = page_num + 1;
     }
     return new_page;
+}
+
+/**
+ * Evicts least recently used pages until the cache is back to PAGER_CACHE_SIZE.
+ * Call only when no page pointers are held, such as between commands. A single
+ * command may therefore go over the limit while it runs.
+ * Parameters:
+ *   pager - Pager whose cache to trim
+ */
+void pager_trim(Pager* pager) {
+    while (pager->page_cache.size() > PAGER_CACHE_SIZE) {
+        uint32_t lru_page_num = pager->lru_list.back();
+        if (pager->dirty_pages.count(lru_page_num)) {
+            if (pager_flush(pager, lru_page_num) != PAGER_SUCCESS) {
+                pager->file_stream.clear();
+                return; // Keep the page: dropping it would lose the change
+            }
+            pager->dirty_pages.erase(lru_page_num);
+        }
+        delete[] static_cast<char*>(pager->page_cache[lru_page_num]);
+        pager->page_cache.erase(lru_page_num);
+        pager->lru_map.erase(lru_page_num);
+        pager->lru_list.pop_back();
+    }
 }
 
 /**
@@ -247,7 +258,8 @@ void mark_page_dirty(Pager* pager, uint32_t page_num) {
 
 /**
  * Validates the freelist for cycles and invalid page numbers.
- * Used to detect corruption in the persistent freelist.
+ * Used to detect corruption in the persistent freelist. Trims the cache as it goes,
+ * so call it only when no page pointers are held.
  * Parameters:
  *   pager - Pager to validate
  * Returns: true if freelist is valid, false if cycle or invalid page detected
@@ -286,6 +298,7 @@ bool validate_free_chain(Pager* pager) {
         uint32_t next_free;
         memcpy(&next_free, page, sizeof(uint32_t));
         current = next_free;
+        pager_trim(pager); // Keep long chains within the cache limit
         
         // Safety: Limit chain length to prevent infinite loops
         if (visited.size() > pager->num_pages) {
@@ -305,13 +318,9 @@ bool validate_free_chain(Pager* pager) {
  * Returns: Page number of newly allocated or reused page
  */
 uint32_t get_unused_page_num(Pager* pager) {
-    // Validate freelist integrity before reuse (detect cycles/corruption)
-    if (pager->free_head != 0 && !validate_free_chain(pager)) {
-        cout << "Warning: Corrupt freelist detected. Allocating new page instead." << endl;
-        pager->free_head = 0; // Reset corrupt freelist
-        return pager->num_pages++;
-    }
-    
+    // The whole chain was validated in new_table(). Walking it again here would load
+    // every free page on every allocation.
+
     // Persistent freelist: use free_head and linked list in file
     if (pager->free_head == 0) {
         // No free pages, allocate a new one
@@ -328,6 +337,7 @@ uint32_t get_unused_page_num(Pager* pager) {
     memcpy(&pager->free_head, page, sizeof(uint32_t));
     // Clear page before reuse
     memset(page, 0, PAGE_SIZE);
+    mark_page_dirty(pager, page_num);
     return page_num;
 }
 
@@ -340,7 +350,8 @@ uint32_t get_unused_page_num(Pager* pager) {
  */
 void free_page(Pager* pager, uint32_t page_num) {
     // Persistent freelist: add page to front of linked list
-    if (pager == nullptr || page_num >= TABLE_MAX_PAGES) {
+    // Page 0 is always the first leaf, and 0 means "none" in the freelist
+    if (pager == nullptr || page_num == 0 || page_num >= TABLE_MAX_PAGES) {
         return;
     }
     void* page = pager_get_page(pager, page_num);
@@ -348,10 +359,10 @@ void free_page(Pager* pager, uint32_t page_num) {
         return;
     }
     // Write current free_head into first 4 bytes of freed page
+    memset(page, 0, PAGE_SIZE);
     memcpy(page, &pager->free_head, sizeof(uint32_t));
     pager->free_head = page_num;
-    // Flush this page immediately
-    pager_flush(pager, page_num);
+    mark_page_dirty(pager, page_num);
 }
 
 // --- Table/Pager Functions  ---
@@ -368,42 +379,29 @@ Table* new_table(const string& filename) {
     Pager* pager = pager_open(filename); // Pager now reads root_page_num
     table->pager = pager;
     
-    // Initialize the root page as a leaf node if it hasn't been initialized yet
     void* root_node = pager_get_page(pager, pager->root_page_num);
-    
-    // Check if the root node needs initialization
-    NodeType node_type = get_node_type(root_node);
-    bool needs_init = false;
-    
-    if (node_type == NODE_LEAF) {
-        // Verify the leaf node has valid data
-        uint32_t num_cells = *get_leaf_node_num_cells(root_node);
-        if (num_cells > LEAF_NODE_MAX_CELLS) {
-            needs_init = true;
-        }
-        // Also check if it's marked as root
-        if (!is_node_root(root_node)) {
-            needs_init = true;
-        }
-    } else if (node_type == NODE_INTERNAL) {
-        // Check if it's a valid internal node
-        if (!is_node_root(root_node)) {
-            needs_init = true;
-        }
-        uint32_t num_keys = *get_internal_node_num_keys(root_node);
-        if (num_keys == 0 && pager->num_pages == 1) {
-            // Internal node with no keys in a single-page DB is invalid
-            needs_init = true;
-        }
-    } else {
-        // Invalid node type
-        needs_init = true;
+    if (root_node == nullptr) {
+        cout << "Error: Cannot read the root page of " << filename << endl;
+        exit(EXIT_FAILURE);
     }
-    
-    if (needs_init) {
-        // Initialize root as a leaf
+
+    // A new file is one page of zeros: make that page an empty root leaf
+    const char* bytes = static_cast<const char*>(root_node);
+    bool is_blank = all_of(bytes, bytes + PAGE_SIZE, [](char byte) { return byte == 0; });
+    if (pager->num_pages == 1 && is_blank) {
         initialize_leaf_node(root_node);
         set_node_root(root_node, true);
+        mark_page_dirty(pager, pager->root_page_num);
+    } else if (!is_node_root(root_node)) {
+        // Stop without writing. Re-initializing the root here would erase the data.
+        cout << "Error: " << filename << " is damaged: page " << pager->root_page_num
+             << " is not a root page. The file was not changed." << endl;
+        exit(EXIT_FAILURE);
+    }
+
+    if (!validate_free_chain(pager)) {
+        cout << "Warning: Corrupt freelist detected. Free pages will not be reused." << endl;
+        pager->free_head = 0;
     }
 
     return table;
@@ -535,7 +533,8 @@ PrepareResult prepare_statement(InputBuffer* input_buffer, Statement* statement)
         stringstream ss(input_buffer->buffer);
         string command;
         int32_t temp_id;
-        ss >> command >> temp_id >> statement->row_to_insert.username >> statement->row_to_insert.email;
+        string username, email; // Reading into the char arrays would cut long values
+        ss >> command >> temp_id >> username >> email;
 
         if (ss.fail()) {
             return PREPARE_SYNTAX_ERROR;
@@ -549,10 +548,11 @@ PrepareResult prepare_statement(InputBuffer* input_buffer, Statement* statement)
         
         statement->row_to_insert.id = static_cast<uint32_t>(temp_id);
 
-        if (strlen(statement->row_to_insert.username) > COLUMN_USERNAME_SIZE ||
-            strlen(statement->row_to_insert.email) > COLUMN_EMAIL_SIZE) {
+        if (username.size() > COLUMN_USERNAME_SIZE || email.size() > COLUMN_EMAIL_SIZE) {
             return PREPARE_STRING_TOO_LONG;
         }
+        strcpy(statement->row_to_insert.username, username.c_str());
+        strcpy(statement->row_to_insert.email, email.c_str());
         return PREPARE_SUCCESS;
     }
 
@@ -610,7 +610,8 @@ PrepareResult prepare_statement(InputBuffer* input_buffer, Statement* statement)
         stringstream ss(input_buffer->buffer);
         string command;
         int32_t temp_id;
-        ss >> command >> temp_id >> statement->row_to_insert.username >> statement->row_to_insert.email;
+        string username, email; // Reading into the char arrays would cut long values
+        ss >> command >> temp_id >> username >> email;
 
         if (ss.fail()) {
             return PREPARE_SYNTAX_ERROR;
@@ -624,10 +625,11 @@ PrepareResult prepare_statement(InputBuffer* input_buffer, Statement* statement)
         
         statement->row_to_insert.id = static_cast<uint32_t>(temp_id);
 
-        if (strlen(statement->row_to_insert.username) > COLUMN_USERNAME_SIZE ||
-            strlen(statement->row_to_insert.email) > COLUMN_EMAIL_SIZE) {
+        if (username.size() > COLUMN_USERNAME_SIZE || email.size() > COLUMN_EMAIL_SIZE) {
             return PREPARE_STRING_TOO_LONG;
         }
+        strcpy(statement->row_to_insert.username, username.c_str());
+        strcpy(statement->row_to_insert.email, email.c_str());
         return PREPARE_SUCCESS;
     }
 
@@ -1061,331 +1063,200 @@ void leaf_node_insert(Cursor* cursor, uint32_t key, Row* value) {
 }
 
 /**
+ * An internal node's contents as plain lists. On the page, child pointers and keys
+ * are interleaved (child 0, key 0, child 1, key 1, ...) with the last child in the
+ * header, so moving entries directly on the page is easy to get wrong.
+ * children.size() is always keys.size() + 1. Every key in children[i] is <= keys[i],
+ * and every key in children[i + 1] is > keys[i].
+ */
+struct InternalEntries {
+    vector<uint32_t> children;
+    vector<uint32_t> keys;
+};
+
+/**
+ * Reads an internal node's children and keys.
+ * Parameters:
+ *   node - Pointer to internal node page
+ * Returns: The node's entries
+ */
+InternalEntries read_internal_entries(void* node) {
+    InternalEntries entries;
+    uint32_t num_keys = *get_internal_node_num_keys(node);
+    for (uint32_t i = 0; i < num_keys; i++) {
+        entries.children.push_back(*get_internal_node_child(node, i));
+        entries.keys.push_back(*get_internal_node_key(node, i));
+    }
+    entries.children.push_back(*get_internal_node_right_child(node));
+    return entries;
+}
+
+/**
+ * Replaces an internal node's children and keys, and marks the page dirty.
+ * Parameters:
+ *   pager    - Pager holding the page
+ *   page_num - Page number of the internal node
+ *   entries  - New contents (at most INTERNAL_NODE_MAX_KEYS keys)
+ */
+void write_internal_entries(Pager* pager, uint32_t page_num, const InternalEntries& entries) {
+    void* node = pager_get_page(pager, page_num);
+    uint32_t num_keys = entries.keys.size();
+    *get_internal_node_num_keys(node) = num_keys; // First: the accessors check bounds
+    for (uint32_t i = 0; i < num_keys; i++) {
+        *get_internal_node_child(node, i) = entries.children[i];
+        *get_internal_node_key(node, i) = entries.keys[i];
+    }
+    *get_internal_node_right_child(node) = entries.children[num_keys];
+    mark_page_dirty(pager, page_num);
+}
+
+/**
+ * Sets a node's parent pointer and marks the node dirty.
+ * Parameters:
+ *   pager           - Pager holding the page
+ *   page_num        - Page number of the child
+ *   parent_page_num - Page number of its new parent
+ */
+void set_parent(Pager* pager, uint32_t page_num, uint32_t parent_page_num) {
+    void* node = pager_get_page(pager, page_num);
+    if (node == nullptr) {
+        return;
+    }
+    *get_node_parent(node) = parent_page_num;
+    mark_page_dirty(pager, page_num);
+}
+
+/**
  * Creates a new root node when the old root splits.
  * The old root becomes the left child, and a new sibling becomes the right child.
  * Parameters:
  *   table                 - Table to update
+ *   separator             - Key between the two children (left <= separator < right)
  *   right_child_page_num  - Page number of the new right child (sibling)
  */
-void create_new_root(Table* table, uint32_t right_child_page_num) {
-    void* root = pager_get_page(table->pager, table->pager->root_page_num); // Get current root
-    if (root == nullptr) {
-        return;
-    }
-    uint32_t left_child_page_num = table->pager->root_page_num; // Old root becomes left child
-    void* right_child = pager_get_page(table->pager, right_child_page_num);
-    if (right_child == nullptr) {
-        return;
-    }
+void create_new_root(Table* table, uint32_t separator, uint32_t right_child_page_num) {
+    Pager* pager = table->pager;
+    uint32_t left_child_page_num = pager->root_page_num; // Old root becomes left child
+    uint32_t new_root_page_num = get_unused_page_num(pager);
 
-    uint32_t new_root_page_num = get_unused_page_num(table->pager);
-    void* new_root = pager_get_page(table->pager, new_root_page_num);
-    if (new_root == nullptr) {
-        return;
-    }
-
+    void* new_root = pager_get_page(pager, new_root_page_num);
     initialize_internal_node(new_root);
     set_node_root(new_root, true);
-    *get_internal_node_num_keys(new_root) = 1;
-    *get_internal_node_child(new_root, 0) = left_child_page_num;
-    *get_internal_node_key(new_root, 0) = get_node_max_key(table->pager, root);
-    *get_internal_node_right_child(new_root) = right_child_page_num;
+    write_internal_entries(pager, new_root_page_num,
+                           {{left_child_page_num, right_child_page_num}, {separator}});
 
-    *get_node_parent(root) = new_root_page_num;
-    *get_node_parent(right_child) = new_root_page_num;
+    set_node_root(pager_get_page(pager, left_child_page_num), false);
+    set_parent(pager, left_child_page_num, new_root_page_num);
+    set_parent(pager, right_child_page_num, new_root_page_num);
 
     // Update the pager's root page number
-    table->pager->root_page_num = new_root_page_num;
-
-    set_node_root(root, false);
-    set_node_root(right_child, false);
-    
-    // Mark all modified pages as dirty
-    mark_page_dirty(table->pager, new_root_page_num);
-    mark_page_dirty(table->pager, left_child_page_num);
-    mark_page_dirty(table->pager, right_child_page_num);
-}
-
-// Forward declaration for internal node operations
-void internal_node_split_and_insert(Table* table, uint32_t parent_page_num, uint32_t child_page_num);
-
-/**
- * Inserts a child/key pair into an internal node.
- * Splits the internal node if it's full.
- * Parameters:
- *   table           - Table containing the B-Tree
- *   parent_page_num - Page number of the internal node
- *   child_page_num  - Page number of the child to insert
- */
-void internal_node_insert(Table* table, uint32_t parent_page_num, uint32_t child_page_num) {
-    // Add a new child/key pair to parent that corresponds to child
-    void* parent = pager_get_page(table->pager, parent_page_num);
-    if (parent == nullptr) {
-        return;
-    }
-    void* child = pager_get_page(table->pager, child_page_num);
-    if (child == nullptr) {
-        return;
-    }
-    uint32_t child_max_key = get_node_max_key(table->pager, child);
-    uint32_t original_num_keys = *get_internal_node_num_keys(parent);
-
-    // Binary search to find insertion index
-    uint32_t min_index = 0;
-    uint32_t max_index = original_num_keys;
-    while (min_index != max_index) {
-        uint32_t mid = (min_index + max_index) / 2;
-        uint32_t key_at_mid = *get_internal_node_key(parent, mid);
-        if (child_max_key < key_at_mid) {
-            max_index = mid;
-        } else {
-            min_index = mid + 1;
-        }
-    }
-    uint32_t index = min_index;
-    
-    // Check if the node needs to be split
-    if (original_num_keys >= INTERNAL_NODE_MAX_KEYS) {
-        internal_node_split_and_insert(table, parent_page_num, child_page_num);
-        return;
-    }
-
-    uint32_t right_child_page_num = *get_internal_node_right_child(parent);
-    void* right_child = pager_get_page(table->pager, right_child_page_num);
-    if (right_child == nullptr) {
-        return;
-    }
-
-    // If the new key is greater than all existing keys, update the right child
-    if (child_max_key > get_node_max_key(table->pager, right_child)) {
-    uint32_t* child_ptr = get_internal_node_child(parent, original_num_keys);
-    if (child_ptr) *child_ptr = right_child_page_num;
-    *get_internal_node_key(parent, original_num_keys) = get_node_max_key(table->pager, right_child);
-    *get_internal_node_right_child(parent) = child_page_num;
-    } else {
-        // Make room for the new cell by shifting cells to the right
-        for (uint32_t i = original_num_keys; i > index; i--) {
-            uint32_t* dest_ptr = get_internal_node_child(parent, i);
-            uint32_t* src_ptr = get_internal_node_child(parent, i - 1);
-            if (dest_ptr && src_ptr) memcpy(dest_ptr, src_ptr, INTERNAL_NODE_CELL_SIZE);
-        }
-        uint32_t* child_ptr = get_internal_node_child(parent, index);
-        if (child_ptr) *child_ptr = child_page_num;
-        *get_internal_node_key(parent, index) = child_max_key;
-    }
-    *get_internal_node_num_keys(parent) += 1;
-    
-    // BUG FIX #4: Mark parent page as dirty after modifying it
-    mark_page_dirty(table->pager, parent_page_num);
+    pager->root_page_num = new_root_page_num;
 }
 
 /**
- * Splits an internal node when it's full and inserts a new child.
- * Distributes keys evenly between old and new nodes, updates parent pointers.
+ * Links a new page into the tree after the page to its left was split.
+ * Splits the parent too if it is full, which may continue up to the root.
  * Parameters:
- *   table           - Table containing the B-Tree
- *   parent_page_num - Page number of the full internal node
- *   child_page_num  - Page number of the child to insert
+ *   table          - Table containing the B-Tree
+ *   left_page_num  - Page that was split (already in the tree)
+ *   separator      - Key between the two pages (left <= separator < right)
+ *   right_page_num - New page holding the upper half
  */
-void internal_node_split_and_insert(Table* table, uint32_t parent_page_num, uint32_t child_page_num) {
-    void* old_node = pager_get_page(table->pager, parent_page_num);
-    if (old_node == nullptr) {
+void insert_into_parent(Table* table, uint32_t left_page_num, uint32_t separator, uint32_t right_page_num) {
+    Pager* pager = table->pager;
+    void* left = pager_get_page(pager, left_page_num);
+    if (is_node_root(left)) {
+        create_new_root(table, separator, right_page_num);
         return;
     }
-    uint32_t old_num_keys = *get_internal_node_num_keys(old_node);
-    
-    // Create a new internal node
-    uint32_t new_page_num = get_unused_page_num(table->pager);
-    void* new_node = pager_get_page(table->pager, new_page_num);
-    if (new_node == nullptr) {
+
+    uint32_t parent_page_num = *get_node_parent(left);
+    void* parent = pager_get_page(pager, parent_page_num);
+    int32_t index = find_child_index_in_parent(parent, left_page_num);
+    if (index < 0) {
+        cout << "Error: Could not find child in parent while splitting" << endl;
         return;
     }
-    initialize_internal_node(new_node);
-    
-    // Allocate a temporary buffer to hold all keys and children including the new one
-    // Zero-initialize to avoid garbage values
-    uint32_t* temp_keys = new uint32_t[INTERNAL_NODE_MAX_KEYS + 1]();
-    uint32_t* temp_children = new uint32_t[INTERNAL_NODE_MAX_KEYS + 2]();
-    
-    // Copy existing keys and children to temp arrays
-    for (uint32_t i = 0; i < old_num_keys; i++) {
-    uint32_t* child_ptr = get_internal_node_child(old_node, i);
-    temp_children[i] = child_ptr ? *child_ptr : 0;
-        temp_keys[i] = *get_internal_node_key(old_node, i);
-    }
-    temp_children[old_num_keys] = *get_internal_node_right_child(old_node);
-    
-    // Find where to insert the new child
-    void* child = pager_get_page(table->pager, child_page_num);
-    if (child == nullptr) {
-        delete[] temp_keys;
-        delete[] temp_children;
+
+    // The new page goes right after the old one and takes over its old key
+    InternalEntries entries = read_internal_entries(parent);
+    entries.children.insert(entries.children.begin() + index + 1, right_page_num);
+    entries.keys.insert(entries.keys.begin() + index, separator);
+    set_parent(pager, right_page_num, parent_page_num);
+
+    if (entries.keys.size() <= INTERNAL_NODE_MAX_KEYS) {
+        write_internal_entries(pager, parent_page_num, entries);
         return;
     }
-    uint32_t child_max_key = get_node_max_key(table->pager, child);
-    uint32_t insert_index = old_num_keys;
-    
-    for (uint32_t i = 0; i < old_num_keys; i++) {
-        if (child_max_key < temp_keys[i]) {
-            insert_index = i;
-            break;
-        }
+
+    // Too many keys: the lower half stays, the middle key moves up, the rest move right
+    uint32_t middle = entries.keys.size() / 2;
+    uint32_t middle_key = entries.keys[middle];
+    InternalEntries upper;
+    upper.keys.assign(entries.keys.begin() + middle + 1, entries.keys.end());
+    upper.children.assign(entries.children.begin() + middle + 1, entries.children.end());
+    entries.keys.resize(middle);
+    entries.children.resize(middle + 1);
+
+    uint32_t new_page_num = get_unused_page_num(pager);
+    initialize_internal_node(pager_get_page(pager, new_page_num));
+    write_internal_entries(pager, parent_page_num, entries);
+    write_internal_entries(pager, new_page_num, upper);
+    for (uint32_t child_page_num : upper.children) {
+        set_parent(pager, child_page_num, new_page_num);
     }
-    
-    // Insert the new key and child into the temp arrays
-    for (uint32_t i = old_num_keys; i > insert_index; i--) {
-        temp_keys[i] = temp_keys[i - 1];
-        temp_children[i + 1] = temp_children[i];
-    }
-    temp_keys[insert_index] = child_max_key;
-    temp_children[insert_index + 1] = child_page_num;
-    
-    // Split point: distribute keys evenly
-    uint32_t split_at = (old_num_keys + 1) / 2;
-    
-    // Update old node with left half
-    *get_internal_node_num_keys(old_node) = split_at;
-    for (uint32_t i = 0; i < split_at; i++) {
-    uint32_t* child_ptr = get_internal_node_child(old_node, i);
-    if (child_ptr) *child_ptr = temp_children[i];
-        *get_internal_node_key(old_node, i) = temp_keys[i];
-    }
-    *get_internal_node_right_child(old_node) = temp_children[split_at];
-    
-    // Populate new node with right half
-    // CRITICAL FIX: new_num_keys should be (old_num_keys + 1) - split_at
-    // because we inserted one new key into the temp array
-    uint32_t new_num_keys = (old_num_keys + 1) - split_at;
-    *get_internal_node_num_keys(new_node) = new_num_keys;
-    for (uint32_t i = 0; i < new_num_keys; i++) {
-    uint32_t* child_ptr = get_internal_node_child(new_node, i);
-    if (child_ptr) *child_ptr = temp_children[split_at + 1 + i];
-        *get_internal_node_key(new_node, i) = temp_keys[split_at + 1 + i];
-    }
-    *get_internal_node_right_child(new_node) = temp_children[old_num_keys + 1];
-    
-    // Update parent pointers for all children of both nodes
-    for (uint32_t i = 0; i <= split_at; i++) {
-    uint32_t* child_ptr = get_internal_node_child(old_node, i <= split_at - 1 ? i : split_at);
-    void* child_node = child_ptr ? pager_get_page(table->pager, *child_ptr) : nullptr;
-        if (i == split_at) {
-            child_node = pager_get_page(table->pager, *get_internal_node_right_child(old_node));
-        }
-        *get_node_parent(child_node) = parent_page_num;
-    }
-    
-    for (uint32_t i = 0; i <= new_num_keys; i++) {
-    uint32_t* child_ptr = i < new_num_keys ? get_internal_node_child(new_node, i) : get_internal_node_right_child(new_node);
-    void* child_node = child_ptr ? pager_get_page(table->pager, *child_ptr) : nullptr;
-        *get_node_parent(child_node) = new_page_num;
-    }
-    
-    // Update parent node
-    *get_node_parent(new_node) = *get_node_parent(old_node);
-    
-    // Free temporary arrays
-    delete[] temp_keys;
-    delete[] temp_children;
-    
-    // BUG FIX #4: Mark both old and new nodes as dirty after split
-    mark_page_dirty(table->pager, parent_page_num);
-    mark_page_dirty(table->pager, new_page_num);
-    
-    // If the old node is root, create a new root
-    if (is_node_root(old_node)) {
-        create_new_root(table, new_page_num);
-    } else {
-        // Insert the new node into its parent
-        uint32_t parent_page_num_for_insert = *get_node_parent(old_node);
-        uint32_t new_max = get_node_max_key(table->pager, old_node);
-        void* parent = pager_get_page(table->pager, parent_page_num_for_insert);
-        
-        // Update the old max key in the parent
-        uint32_t num_keys = *get_internal_node_num_keys(parent);
-        for (uint32_t i = 0; i < num_keys; i++) {
-            if (*get_internal_node_child(parent, i) == parent_page_num) {
-                *get_internal_node_key(parent, i) = new_max;
-                break;
-            }
-        }
-        
-        // BUG FIX #4: Mark parent as dirty after updating key
-        mark_page_dirty(table->pager, parent_page_num_for_insert);
-        
-        // Insert the new child into the parent (this may recursively split)
-        internal_node_insert(table, parent_page_num_for_insert, new_page_num);
-    }
+
+    insert_into_parent(table, parent_page_num, middle_key, new_page_num);
 }
 
 /**
  * Splits a full leaf node and inserts a new key-value pair.
- * Creates a new leaf node, distributes cells evenly, updates parent.
+ * The new row is placed before the parent is updated, so the key between the two
+ * leaves always covers it.
  * Parameters:
  *   cursor - Cursor pointing to insertion position in full leaf
  *   key    - Key to insert
  *   value  - Row data to insert
  */
 void leaf_node_split_and_insert(Cursor* cursor, uint32_t key, Row* value) {
-    void* old_node = pager_get_page(cursor->table->pager, cursor->page_num);
+    Pager* pager = cursor->table->pager;
+    void* old_node = pager_get_page(pager, cursor->page_num);
     if (old_node == nullptr) {
         return;
     }
 
-    uint32_t new_page_num = get_unused_page_num(cursor->table->pager);
-    void* new_node = pager_get_page(cursor->table->pager, new_page_num);
+    uint32_t new_page_num = get_unused_page_num(pager);
+    void* new_node = pager_get_page(pager, new_page_num);
     if (new_node == nullptr) {
         return;
     }
     initialize_leaf_node(new_node);
-
-    uint32_t old_next = *get_leaf_node_next_leaf(old_node);
-    *get_leaf_node_next_leaf(new_node) = old_next;
+    *get_leaf_node_next_leaf(new_node) = *get_leaf_node_next_leaf(old_node);
     *get_leaf_node_next_leaf(old_node) = new_page_num;
 
+    // Line up all cells, including the new one, in key order
     uint32_t num_cells = *get_leaf_node_num_cells(old_node);
-    uint32_t split_at = (num_cells + 1) / 2;
+    uint32_t position = cursor->cell_num;
+    vector<char> cells((num_cells + 1) * LEAF_NODE_CELL_SIZE);
+    char* new_cell = cells.data() + position * LEAF_NODE_CELL_SIZE;
+    memcpy(cells.data(), get_leaf_node_cell(old_node, 0), position * LEAF_NODE_CELL_SIZE);
+    memcpy(new_cell, &key, LEAF_NODE_KEY_SIZE);
+    serialize_row(value, new_cell + LEAF_NODE_KEY_SIZE);
+    memcpy(new_cell + LEAF_NODE_CELL_SIZE, get_leaf_node_cell(old_node, position),
+           (num_cells - position) * LEAF_NODE_CELL_SIZE);
 
-    for (int32_t i = num_cells - 1; i >= split_at; i--) {
-        void* destination_cell = get_leaf_node_cell(new_node, i - split_at);
-        void* source_cell = get_leaf_node_cell(old_node, i);
-        memcpy(destination_cell, source_cell, LEAF_NODE_CELL_SIZE);
-    }
+    // Lower half stays in the old leaf, upper half goes to the new one
+    uint32_t left_count = (num_cells + 1) / 2;
+    uint32_t right_count = num_cells + 1 - left_count;
+    memcpy(get_leaf_node_cell(old_node, 0), cells.data(), left_count * LEAF_NODE_CELL_SIZE);
+    memcpy(get_leaf_node_cell(new_node, 0), cells.data() + left_count * LEAF_NODE_CELL_SIZE,
+           right_count * LEAF_NODE_CELL_SIZE);
+    *get_leaf_node_num_cells(old_node) = left_count;
+    *get_leaf_node_num_cells(new_node) = right_count;
+    mark_page_dirty(pager, cursor->page_num);
+    mark_page_dirty(pager, new_page_num);
 
-    *get_leaf_node_num_cells(old_node) = split_at;
-    *get_leaf_node_num_cells(new_node) = num_cells - split_at;
-
-    // Update parent pointers
-    *get_node_parent(new_node) = *get_node_parent(old_node);
-
-    if (is_node_root(old_node)) {
-        create_new_root(cursor->table, new_page_num);
-    } else {
-        uint32_t parent_page_num = *get_node_parent(old_node);
-        uint32_t new_max = get_node_max_key(cursor->table->pager, old_node);
-        void* parent = pager_get_page(cursor->table->pager, parent_page_num);
-        
-        // Update the old max key in the parent
-        uint32_t num_keys = *get_internal_node_num_keys(parent);
-        for (uint32_t i = 0; i < num_keys; i++) {
-            if (*get_internal_node_child(parent, i) == cursor->page_num) {
-                *get_internal_node_key(parent, i) = new_max;
-                break;
-            }
-        }
-        
-        // Insert the new child into the parent
-        internal_node_insert(cursor->table, parent_page_num, new_page_num);
-    }
-
-    if (key <= *get_leaf_node_key(old_node, split_at - 1)) {
-        Cursor* left_cursor = leaf_node_find(cursor->table, cursor->page_num, key);
-        leaf_node_insert(left_cursor, key, value);
-        delete left_cursor;
-    } else {
-        Cursor* right_cursor = leaf_node_find(cursor->table, new_page_num, key);
-        leaf_node_insert(right_cursor, key, value);
-        delete right_cursor;
-    }
+    insert_into_parent(cursor->table, cursor->page_num, *get_leaf_node_key(old_node, left_count - 1), new_page_num);
 }
 
 /**
@@ -1445,6 +1316,33 @@ int32_t find_child_index_in_parent(void* parent, uint32_t child_page_num) {
 }
 
 /**
+ * Finishes a merge: updates the parent, which has just lost one child.
+ * An empty root is replaced by its only child; other nodes may underflow in turn.
+ * Parameters:
+ *   table           - Table containing the B-Tree
+ *   parent_page_num - Page number of the parent
+ *   entries         - The parent's remaining children and keys
+ */
+void update_parent_after_merge(Table* table, uint32_t parent_page_num, const InternalEntries& entries) {
+    Pager* pager = table->pager;
+    void* parent = pager_get_page(pager, parent_page_num);
+
+    if (is_node_root(parent) && entries.keys.empty()) {
+        uint32_t new_root_page_num = entries.children[0];
+        set_node_root(pager_get_page(pager, new_root_page_num), true);
+        set_parent(pager, new_root_page_num, 0); // Root has no parent
+        pager->root_page_num = new_root_page_num;
+        free_page(pager, parent_page_num);
+        return;
+    }
+
+    write_internal_entries(pager, parent_page_num, entries);
+    if (!is_node_root(parent) && entries.keys.size() < INTERNAL_NODE_MIN_KEYS) {
+        handle_internal_underflow(table, parent_page_num);
+    }
+}
+
+/**
  * Handles underflow in a leaf node (< 50% full) after deletion.
  * Attempts to borrow from siblings, otherwise merges with a sibling.
  * May recursively trigger underflow handling in parent.
@@ -1453,370 +1351,81 @@ int32_t find_child_index_in_parent(void* parent, uint32_t child_page_num) {
  *   page_num - Page number of underflowing leaf node
  */
 void handle_leaf_underflow(Table* table, uint32_t page_num) {
-    // SAFETY: Comprehensive null guards
-    if (table == nullptr || table->pager == nullptr) {
-        cout << "Error: Null table or pager in handle_leaf_underflow" << endl;
-        return;
+    Pager* pager = table->pager;
+    void* node = pager_get_page(pager, page_num);
+    if (node == nullptr || is_node_root(node)) {
+        return; // The root may have fewer cells
     }
-    
-    void* node = pager_get_page(table->pager, page_num);
-    if (node == nullptr) {
-        cout << "Error: Could not load page " << page_num << " in handle_leaf_underflow" << endl;
-        return;
-    }
-    
+
     uint32_t parent_page_num = *get_node_parent(node);
-    
-    // If this is root, no underflow handling needed (root can have fewer cells)
-    if (is_node_root(node)) {
-        return;
-    }
-    
-    void* parent = pager_get_page(table->pager, parent_page_num);
-    if (parent == nullptr) {
-        cout << "Error: Could not load parent page " << parent_page_num << " in handle_leaf_underflow" << endl;
-        return;
-    }
-    
-    int32_t child_index = find_child_index_in_parent(parent, page_num);
-    
-    if (child_index < 0) {
+    void* parent = pager_get_page(pager, parent_page_num);
+    int32_t index = parent == nullptr ? -1 : find_child_index_in_parent(parent, page_num);
+    if (index < 0) {
         cout << "Error: Could not find child in parent during underflow handling" << endl;
         return;
     }
-    
-    uint32_t num_parent_keys = *get_internal_node_num_keys(parent);
-    
-    // Try to borrow from right sibling first
-    if ((uint32_t)child_index < num_parent_keys) {
-        uint32_t right_sibling_page_num;
-        if ((uint32_t)child_index == num_parent_keys - 1) {
-            right_sibling_page_num = *get_internal_node_right_child(parent);
-        } else {
-            right_sibling_page_num = *get_internal_node_child(parent, child_index + 1);
-        }
-        
-        void* right_sibling = pager_get_page(table->pager, right_sibling_page_num);
-        if (right_sibling == nullptr) {
-        } else {
-            uint32_t right_sibling_cells = *get_leaf_node_num_cells(right_sibling);
-            
-            // If right sibling has extra cells, borrow one
-            if (right_sibling_cells > LEAF_NODE_MIN_CELLS) {
-            // Move the first cell from right sibling to end of current node
-            uint32_t current_cells = *get_leaf_node_num_cells(node);
-            void* dest = get_leaf_node_cell(node, current_cells);
-            void* src = get_leaf_node_cell(right_sibling, 0);
-            memcpy(dest, src, LEAF_NODE_CELL_SIZE);
-            
-            // Shift cells in right sibling left
-            // CRITICAL FIX: Use memmove instead of memcpy for overlapping memory regions
-            for (uint32_t i = 0; i < right_sibling_cells - 1; i++) {
-                void* dest_sib = get_leaf_node_cell(right_sibling, i);
-                void* src_sib = get_leaf_node_cell(right_sibling, i + 1);
-                memmove(dest_sib, src_sib, LEAF_NODE_CELL_SIZE);
-            }
-            
-            *get_leaf_node_num_cells(node) = current_cells + 1;
-            *get_leaf_node_num_cells(right_sibling) = right_sibling_cells - 1;
-            
-            // CRITICAL FIX: Update BOTH parent keys after borrowing
-            // key[child_index] should be max of current node (we just added a cell)
-            // key[child_index+1] should be max of right sibling (if it exists as a key, not right_child)
-            *get_internal_node_key(parent, child_index) = get_node_max_key(table->pager, node);
-            
-            // If right sibling is NOT the rightmost child, update its key too
-            if ((uint32_t)child_index + 1 < num_parent_keys) {
-                *get_internal_node_key(parent, child_index + 1) = get_node_max_key(table->pager, right_sibling);
-            }
-            
-            // BUG FIX #4: Mark all modified pages as dirty (node, sibling, parent)
-            mark_page_dirty(table->pager, page_num);
-            mark_page_dirty(table->pager, right_sibling_page_num);
-            mark_page_dirty(table->pager, parent_page_num);
-            
-            return; // Successfully borrowed
-            }
+
+    InternalEntries entries = read_internal_entries(parent);
+    bool has_left = index > 0;
+    bool has_right = (uint32_t)index < entries.keys.size();
+    uint32_t num_cells = *get_leaf_node_num_cells(node);
+
+    // Try to borrow the first cell of the right sibling
+    if (has_right) {
+        uint32_t right_page_num = entries.children[index + 1];
+        void* right = pager_get_page(pager, right_page_num);
+        uint32_t right_cells = *get_leaf_node_num_cells(right);
+        if (right_cells > LEAF_NODE_MIN_CELLS) {
+            memcpy(get_leaf_node_cell(node, num_cells), get_leaf_node_cell(right, 0), LEAF_NODE_CELL_SIZE);
+            memmove(get_leaf_node_cell(right, 0), get_leaf_node_cell(right, 1),
+                    (right_cells - 1) * LEAF_NODE_CELL_SIZE);
+            *get_leaf_node_num_cells(node) = num_cells + 1;
+            *get_leaf_node_num_cells(right) = right_cells - 1;
+            entries.keys[index] = *get_leaf_node_key(node, num_cells);
+            write_internal_entries(pager, parent_page_num, entries);
+            mark_page_dirty(pager, page_num);
+            mark_page_dirty(pager, right_page_num);
+            return;
         }
     }
-    
-    // Try to borrow from left sibling
-    if (child_index > 0) {
-        uint32_t left_sibling_page_num = *get_internal_node_child(parent, child_index - 1);
-        void* left_sibling = pager_get_page(table->pager, left_sibling_page_num);
-        if (left_sibling == nullptr) {
-        } else {
-            uint32_t left_sibling_cells = *get_leaf_node_num_cells(left_sibling);
-            
-            // If left sibling has extra cells, borrow one
-            if (left_sibling_cells > LEAF_NODE_MIN_CELLS) {
-            uint32_t current_cells = *get_leaf_node_num_cells(node);
-            
-            // Make room at the beginning of current node
-            // CRITICAL FIX: Use memmove instead of memcpy for overlapping memory regions
-            for (int32_t i = current_cells; i > 0; i--) {
-                void* dest = get_leaf_node_cell(node, i);
-                void* src = get_leaf_node_cell(node, i - 1);
-                memmove(dest, src, LEAF_NODE_CELL_SIZE);
-            }
-            
-            // Move last cell from left sibling to beginning of current node
-            void* dest = get_leaf_node_cell(node, 0);
-            void* src = get_leaf_node_cell(left_sibling, left_sibling_cells - 1);
-            memcpy(dest, src, LEAF_NODE_CELL_SIZE);
-            
-            *get_leaf_node_num_cells(node) = current_cells + 1;
-            *get_leaf_node_num_cells(left_sibling) = left_sibling_cells - 1;
-            
-            // Update parent key for left sibling
-            uint32_t new_left_max = get_node_max_key(table->pager, left_sibling);
-            *get_internal_node_key(parent, child_index - 1) = new_left_max;
-            
-            // BUG FIX #4: Mark all modified pages as dirty (node, sibling, parent)
-            mark_page_dirty(table->pager, page_num);
-            mark_page_dirty(table->pager, left_sibling_page_num);
-            mark_page_dirty(table->pager, parent_page_num);
-            
-            return; // Successfully borrowed
-            }
+
+    // Try to borrow the last cell of the left sibling
+    if (has_left) {
+        uint32_t left_page_num = entries.children[index - 1];
+        void* left = pager_get_page(pager, left_page_num);
+        uint32_t left_cells = *get_leaf_node_num_cells(left);
+        if (left_cells > LEAF_NODE_MIN_CELLS) {
+            memmove(get_leaf_node_cell(node, 1), get_leaf_node_cell(node, 0), num_cells * LEAF_NODE_CELL_SIZE);
+            memcpy(get_leaf_node_cell(node, 0), get_leaf_node_cell(left, left_cells - 1), LEAF_NODE_CELL_SIZE);
+            *get_leaf_node_num_cells(node) = num_cells + 1;
+            *get_leaf_node_num_cells(left) = left_cells - 1;
+            entries.keys[index - 1] = *get_leaf_node_key(left, left_cells - 2);
+            write_internal_entries(pager, parent_page_num, entries);
+            mark_page_dirty(pager, page_num);
+            mark_page_dirty(pager, left_page_num);
+            return;
         }
     }
-    
-    // Cannot borrow - must merge with a sibling
-    // Prefer merging with left sibling if it exists
-    if (child_index > 0) {
-        // Merge with left sibling
-        // CRITICAL FIX: Merge left sibling INTO current node (not vice versa)
-        // This preserves the current node's page number, so next pointers from
-        // other nodes remain valid
-        uint32_t left_sibling_page_num = *get_internal_node_child(parent, child_index - 1);
-        void* left_sibling = pager_get_page(table->pager, left_sibling_page_num);
-        uint32_t left_cells = *get_leaf_node_num_cells(left_sibling);
-        uint32_t current_cells = *get_leaf_node_num_cells(node);
-        
-        // Make room at the beginning of current node for left sibling's cells
-        for (int32_t i = current_cells - 1; i >= 0; i--) {
-            void* dest = get_leaf_node_cell(node, left_cells + i);
-            void* src = get_leaf_node_cell(node, i);
-            memmove(dest, src, LEAF_NODE_CELL_SIZE);
-        }
-        
-        // Copy all cells from left sibling to beginning of current node
-        for (uint32_t i = 0; i < left_cells; i++) {
-            void* dest = get_leaf_node_cell(node, i);
-            void* src = get_leaf_node_cell(left_sibling, i);
-            memcpy(dest, src, LEAF_NODE_CELL_SIZE);
-        }
-        
-        *get_leaf_node_num_cells(node) = left_cells + current_cells;
-        
-        // BUG FIX #3: Replace O(n²) bubble sort with O(n log n) sort
-        // Prior borrowing operations may have left keys unsorted, so sorting is necessary
-        uint32_t total_cells = left_cells + current_cells;
-        if (total_cells > 1) {
-            // Create vector of (key, cell_index) pairs
-            std::vector<std::pair<uint32_t, uint32_t>> key_indices;
-            key_indices.reserve(total_cells);
-            for (uint32_t i = 0; i < total_cells; i++) {
-                key_indices.push_back({*get_leaf_node_key(node, i), i});
-            }
-            
-            // Sort by key (O(n log n))
-            std::sort(key_indices.begin(), key_indices.end());
-            
-            // Create temporary buffer and rearrange cells according to sorted order
-            char* temp_buffer = new char[total_cells * LEAF_NODE_CELL_SIZE];
-            for (uint32_t i = 0; i < total_cells; i++) {
-                uint32_t old_index = key_indices[i].second;
-                memcpy(temp_buffer + i * LEAF_NODE_CELL_SIZE, get_leaf_node_cell(node, old_index), LEAF_NODE_CELL_SIZE);
-            }
-            
-            // Copy sorted cells back to node
-            for (uint32_t i = 0; i < total_cells; i++) {
-                memcpy(get_leaf_node_cell(node, i), temp_buffer + i * LEAF_NODE_CELL_SIZE, LEAF_NODE_CELL_SIZE);
-            }
-            
-            delete[] temp_buffer;
-        }
-        
-        // Current node keeps its next pointer (already correct)
-        // No need to update since we're keeping this node
-        
-        // CRITICAL FIX: Update current node's max key in parent
-        uint32_t new_max = get_node_max_key(table->pager, node);
-        *get_internal_node_key(parent, child_index) = new_max;
-        
-        // Update left sibling's key if it exists
-        if (child_index > 1) {
-            *get_internal_node_key(parent, child_index - 1) = get_node_max_key(table->pager, left_sibling);
-        }
-        
-        // Remove left sibling's entry from parent
-        // Shift keys and children left
-        // CRITICAL FIX: Use memmove for safe overlapping memory operations
-        if (child_index > 1) {
-            // Shift children
-            memmove(get_internal_node_child(parent, child_index - 1),
-                   get_internal_node_child(parent, child_index),
-                   (num_parent_keys - child_index) * sizeof(uint32_t));
-            // Shift keys
-            memmove(get_internal_node_key(parent, child_index - 1),
-                   get_internal_node_key(parent, child_index),
-                   (num_parent_keys - child_index) * sizeof(uint32_t));
-        } else {
-            // Left sibling is child[0], so shift everything from child[1] onward
-            memmove(get_internal_node_child(parent, 0),
-                   get_internal_node_child(parent, 1),
-                   (num_parent_keys - 1) * sizeof(uint32_t));
-            memmove(get_internal_node_key(parent, 0),
-                   get_internal_node_key(parent, 1),
-                   (num_parent_keys - 1) * sizeof(uint32_t));
-        }
-        
-        // Update parent key count
-        *get_internal_node_num_keys(parent) = num_parent_keys - 1;
-        
-        // CRITICAL FIX: After shifting, update all shifted keys to reflect their actual child max keys
-        // This is necessary because we just removed a node, and the keys may no longer be accurate
-        for (uint32_t i = child_index - 1; i < *get_internal_node_num_keys(parent); i++) {
-            uint32_t child_page = *get_internal_node_child(parent, i);
-            void* child_node = pager_get_page(table->pager, child_page);
-            if (child_node != nullptr) {
-                uint32_t child_max = get_node_max_key(table->pager, child_node);
-                *get_internal_node_key(parent, i) = child_max;
-            }
-        }
-        
-        // BUG FIX #4: Mark modified pages as dirty before any potential recursion
-        mark_page_dirty(table->pager, page_num);  // Current node was modified
-        mark_page_dirty(table->pager, parent_page_num);  // Parent was modified
-        
-        // Special case: if parent is root and now has only 1 child
-        if (is_node_root(parent) && *get_internal_node_num_keys(parent) == 0) {
-            // The merged node (current node) becomes the new root
-            table->pager->root_page_num = page_num;
-            set_node_root(node, true);
-            *get_node_parent(node) = 0; // Root has no parent
-            // Free the left sibling (which was merged into current)
-            free_page(table->pager, left_sibling_page_num);
-        } else if (!is_node_root(parent) && *get_internal_node_num_keys(parent) < INTERNAL_NODE_MIN_KEYS) {
-            // CRITICAL: Free BEFORE recursive call to avoid use-after-free
-            free_page(table->pager, left_sibling_page_num);
-            // Parent now has underflow - recursively handle it
-            handle_internal_underflow(table, parent_page_num);
-        } else {
-            // No underflow, safe to free the left sibling
-            free_page(table->pager, left_sibling_page_num);
-        }
-        
-    } else {
-        // Must merge with right sibling (we are the leftmost child)
-        uint32_t right_sibling_page_num = *get_internal_node_child(parent, child_index + 1);
-        void* right_sibling = pager_get_page(table->pager, right_sibling_page_num);
-        uint32_t right_cells = *get_leaf_node_num_cells(right_sibling);
-        uint32_t current_cells = *get_leaf_node_num_cells(node);
-        
-        // Copy all cells from right sibling to current node
-        for (uint32_t i = 0; i < right_cells; i++) {
-            void* dest = get_leaf_node_cell(node, current_cells + i);
-            void* src = get_leaf_node_cell(right_sibling, i);
-            memcpy(dest, src, LEAF_NODE_CELL_SIZE);
-        }
-        
-        *get_leaf_node_num_cells(node) = current_cells + right_cells;
-        
-        // BUG FIX #3: Replace O(n²) bubble sort with O(n log n) sort
-        // Prior borrowing operations may have left keys unsorted, so sorting is necessary
-        uint32_t total_cells = current_cells + right_cells;
-        if (total_cells > 1) {
-            // Create vector of (key, cell_index) pairs
-            std::vector<std::pair<uint32_t, uint32_t>> key_indices;
-            key_indices.reserve(total_cells);
-            for (uint32_t i = 0; i < total_cells; i++) {
-                key_indices.push_back({*get_leaf_node_key(node, i), i});
-            }
-            
-            // Sort by key (O(n log n))
-            std::sort(key_indices.begin(), key_indices.end());
-            
-            // Create temporary buffer and rearrange cells according to sorted order
-            char* temp_buffer = new char[total_cells * LEAF_NODE_CELL_SIZE];
-            for (uint32_t i = 0; i < total_cells; i++) {
-                uint32_t old_index = key_indices[i].second;
-                memcpy(temp_buffer + i * LEAF_NODE_CELL_SIZE, get_leaf_node_cell(node, old_index), LEAF_NODE_CELL_SIZE);
-            }
-            
-            // Copy sorted cells back to node
-            for (uint32_t i = 0; i < total_cells; i++) {
-                memcpy(get_leaf_node_cell(node, i), temp_buffer + i * LEAF_NODE_CELL_SIZE, LEAF_NODE_CELL_SIZE);
-            }
-            
-            delete[] temp_buffer;
-        }
-        
-        // Update next leaf pointer
-        *get_leaf_node_next_leaf(node) = *get_leaf_node_next_leaf(right_sibling);
-        
-        // CRITICAL FIX: Update current node's max key in parent BEFORE shifting
-        // Must do this before removing entries while indices are still correct
-        uint32_t new_max = get_node_max_key(table->pager, node);
-        *get_internal_node_key(parent, child_index) = new_max;
-        
-        // Remove right sibling's entry from parent
-        // CRITICAL FIX: Use memmove for safe overlapping memory operations
-        if (child_index + 1 < num_parent_keys - 1) {
-            // Shift children
-            memmove(get_internal_node_child(parent, child_index + 1),
-                   get_internal_node_child(parent, child_index + 2),
-                   (num_parent_keys - child_index - 2) * sizeof(uint32_t));
-            // Shift keys
-            memmove(get_internal_node_key(parent, child_index + 1),
-                   get_internal_node_key(parent, child_index + 2),
-                   (num_parent_keys - child_index - 2) * sizeof(uint32_t));
-        }
-        
-        // Update right child
-        if (child_index + 1 == num_parent_keys - 1) {
-            // Right sibling was second to last, so right child becomes last child
-            *get_internal_node_child(parent, num_parent_keys - 1) = *get_internal_node_right_child(parent);
-        } else {
-            *get_internal_node_child(parent, num_parent_keys - 1) = *get_internal_node_right_child(parent);
-        }
-        
-        *get_internal_node_num_keys(parent) = num_parent_keys - 1;
-        
-        // CRITICAL FIX: After shifting, update all shifted keys to reflect their actual child max keys
-        for (uint32_t i = child_index; i < *get_internal_node_num_keys(parent); i++) {
-            uint32_t child_page = *get_internal_node_child(parent, i);
-            void* child_node = pager_get_page(table->pager, child_page);
-            if (child_node != nullptr) {
-                uint32_t child_max = get_node_max_key(table->pager, child_node);
-                *get_internal_node_key(parent, i) = child_max;
-            }
-        }
-        
-        // BUG FIX #4: Mark modified pages as dirty before any potential recursion
-        mark_page_dirty(table->pager, page_num);  // Current node was modified
-        mark_page_dirty(table->pager, parent_page_num);  // Parent was modified
-        
-        // Special case: if parent is root and now has only 1 child
-        if (is_node_root(parent) && *get_internal_node_num_keys(parent) == 0) {
-            // The merged node becomes the new root
-            table->pager->root_page_num = page_num;
-            set_node_root(node, true);
-            *get_node_parent(node) = 0; // Root has no parent
-            // Safe to free now
-            free_page(table->pager, right_sibling_page_num);
-        } else if (!is_node_root(parent) && *get_internal_node_num_keys(parent) < INTERNAL_NODE_MIN_KEYS) {
-            // CRITICAL: Free BEFORE recursive call
-            free_page(table->pager, right_sibling_page_num);
-            // Parent now has underflow - recursively handle it
-            handle_internal_underflow(table, parent_page_num);
-        } else {
-            // No underflow, safe to free
-            free_page(table->pager, right_sibling_page_num);
-        }
-    }
+
+    // Cannot borrow: merge two neighbours. Always empty the right one into the left,
+    // because the leaf before them points to the left one (next_leaf).
+    uint32_t left_index = has_left ? index - 1 : index;
+    uint32_t left_page_num = entries.children[left_index];
+    uint32_t right_page_num = entries.children[left_index + 1];
+    void* left = pager_get_page(pager, left_page_num);
+    void* right = pager_get_page(pager, right_page_num);
+    uint32_t left_cells = *get_leaf_node_num_cells(left);
+    uint32_t right_cells = *get_leaf_node_num_cells(right);
+
+    memcpy(get_leaf_node_cell(left, left_cells), get_leaf_node_cell(right, 0), right_cells * LEAF_NODE_CELL_SIZE);
+    *get_leaf_node_num_cells(left) = left_cells + right_cells;
+    *get_leaf_node_next_leaf(left) = *get_leaf_node_next_leaf(right);
+    mark_page_dirty(pager, left_page_num);
+    free_page(pager, right_page_num);
+
+    entries.keys.erase(entries.keys.begin() + left_index);
+    entries.children.erase(entries.children.begin() + left_index + 1);
+    update_parent_after_merge(table, parent_page_num, entries);
 }
 
 /**
@@ -1828,307 +1437,84 @@ void handle_leaf_underflow(Table* table, uint32_t page_num) {
  *   page_num - Page number of underflowing internal node
  */
 void handle_internal_underflow(Table* table, uint32_t page_num) {
-    // SAFETY: Comprehensive null guards
-    if (table == nullptr || table->pager == nullptr) {
-        cout << "Error: Null table or pager in handle_internal_underflow" << endl;
+    Pager* pager = table->pager;
+    void* node = pager_get_page(pager, page_num);
+    if (node == nullptr || is_node_root(node)) {
         return;
     }
-    
-    void* node = pager_get_page(table->pager, page_num);
-    if (node == nullptr) {
-        cout << "Error: Could not load page " << page_num << " in handle_internal_underflow" << endl;
-        return;
-    }
-    
+
     uint32_t parent_page_num = *get_node_parent(node);
-    
-    // If this is root, no underflow handling needed
-    if (is_node_root(node)) {
-        return;
-    }
-    
-    void* parent = pager_get_page(table->pager, parent_page_num);
-    if (parent == nullptr) {
-        cout << "Error: Could not load parent page " << parent_page_num << " in handle_internal_underflow" << endl;
-        return;
-    }
-    
-    int32_t child_index = find_child_index_in_parent(parent, page_num);
-    
-    if (child_index < 0) {
+    void* parent = pager_get_page(pager, parent_page_num);
+    int32_t index = parent == nullptr ? -1 : find_child_index_in_parent(parent, page_num);
+    if (index < 0) {
         cout << "Error: Could not find child in parent during internal underflow handling" << endl;
         return;
     }
-    
-    uint32_t num_parent_keys = *get_internal_node_num_keys(parent);
-    uint32_t num_keys = *get_internal_node_num_keys(node);
-    
-    // Try to borrow from right sibling first
-    if ((uint32_t)child_index < num_parent_keys) {
-        uint32_t right_sibling_page_num;
-        if ((uint32_t)child_index == num_parent_keys - 1) {
-            right_sibling_page_num = *get_internal_node_right_child(parent);
-        } else {
-            right_sibling_page_num = *get_internal_node_child(parent, child_index + 1);
-        }
-        
-        void* right_sibling = pager_get_page(table->pager, right_sibling_page_num);
-        if (right_sibling != nullptr) {
-            uint32_t right_keys = *get_internal_node_num_keys(right_sibling);
-            
-            // If right sibling has extra keys, borrow one
-            if (right_keys > INTERNAL_NODE_MIN_KEYS) {
-                // Move first child and key from right sibling to end of current node
-                uint32_t borrowed_child = *get_internal_node_child(right_sibling, 0);
-                uint32_t borrowed_key = *get_internal_node_key(right_sibling, 0);
-                
-                // Add to current node
-                *get_internal_node_child(node, num_keys + 1) = *get_internal_node_right_child(node);
-                *get_internal_node_right_child(node) = borrowed_child;
-                *get_internal_node_key(node, num_keys) = get_node_max_key(table->pager, node);
-                *get_internal_node_num_keys(node) = num_keys + 1;
-                
-                // Update parent pointer of borrowed child
-                void* borrowed_child_node = pager_get_page(table->pager, borrowed_child);
-                if (borrowed_child_node != nullptr) {
-                    *get_node_parent(borrowed_child_node) = page_num;
-                }
-                
-                // Shift keys and children in right sibling left
-                // CRITICAL FIX: Use memmove for safe overlapping memory operations
-                if (right_keys > 1) {
-                    memmove(get_internal_node_child(right_sibling, 0),
-                           get_internal_node_child(right_sibling, 1),
-                           (right_keys - 1) * sizeof(uint32_t));
-                    memmove(get_internal_node_key(right_sibling, 0),
-                           get_internal_node_key(right_sibling, 1),
-                           (right_keys - 1) * sizeof(uint32_t));
-                }
-                *get_internal_node_child(right_sibling, right_keys - 1) = *get_internal_node_right_child(right_sibling);
-                *get_internal_node_num_keys(right_sibling) = right_keys - 1;
-                
-                // Update parent key
-                uint32_t new_max = get_node_max_key(table->pager, node);
-                *get_internal_node_key(parent, child_index) = new_max;
-                
-                // BUG FIX #4: Mark all modified pages as dirty (node, sibling, parent, borrowed child)
-                mark_page_dirty(table->pager, page_num);
-                mark_page_dirty(table->pager, right_sibling_page_num);
-                mark_page_dirty(table->pager, parent_page_num);
-                if (borrowed_child_node != nullptr) {
-                    mark_page_dirty(table->pager, borrowed_child);
-                }
-                
-                return; // Successfully borrowed
-            }
+
+    InternalEntries parent_entries = read_internal_entries(parent);
+    InternalEntries entries = read_internal_entries(node);
+    bool has_left = index > 0;
+    bool has_right = (uint32_t)index < parent_entries.keys.size();
+
+    // Try to borrow the first child of the right sibling. Keys rotate through the
+    // parent: its key comes down, and the sibling's first key goes up.
+    if (has_right) {
+        uint32_t right_page_num = parent_entries.children[index + 1];
+        InternalEntries right = read_internal_entries(pager_get_page(pager, right_page_num));
+        if (right.keys.size() > INTERNAL_NODE_MIN_KEYS) {
+            uint32_t moved_child = right.children.front();
+            entries.keys.push_back(parent_entries.keys[index]);
+            entries.children.push_back(moved_child);
+            parent_entries.keys[index] = right.keys.front();
+            right.keys.erase(right.keys.begin());
+            right.children.erase(right.children.begin());
+            write_internal_entries(pager, page_num, entries);
+            write_internal_entries(pager, right_page_num, right);
+            write_internal_entries(pager, parent_page_num, parent_entries);
+            set_parent(pager, moved_child, page_num);
+            return;
         }
     }
-    
-    // Try to borrow from left sibling
-    if (child_index > 0) {
-        uint32_t left_sibling_page_num = *get_internal_node_child(parent, child_index - 1);
-        void* left_sibling = pager_get_page(table->pager, left_sibling_page_num);
-        if (left_sibling != nullptr) {
-            uint32_t left_keys = *get_internal_node_num_keys(left_sibling);
-            
-            // If left sibling has extra keys, borrow one
-            if (left_keys > INTERNAL_NODE_MIN_KEYS) {
-                // Make room at beginning of current node
-                // CRITICAL FIX: Use memmove for safe overlapping memory operations
-                if (num_keys > 0) {
-                    memmove(get_internal_node_child(node, 1),
-                           get_internal_node_child(node, 0),
-                           (num_keys + 1) * sizeof(uint32_t));
-                    memmove(get_internal_node_key(node, 1),
-                           get_internal_node_key(node, 0),
-                           num_keys * sizeof(uint32_t));
-                }
-                
-                // Borrow last key and child from left sibling
-                uint32_t borrowed_child = *get_internal_node_right_child(left_sibling);
-                uint32_t borrowed_key = get_node_max_key(table->pager, left_sibling);
-                
-                *get_internal_node_child(node, 0) = borrowed_child;
-                *get_internal_node_key(node, 0) = borrowed_key;
-                *get_internal_node_num_keys(node) = num_keys + 1;
-                
-                // Update parent pointer of borrowed child
-                void* borrowed_child_node = pager_get_page(table->pager, borrowed_child);
-                if (borrowed_child_node != nullptr) {
-                    *get_node_parent(borrowed_child_node) = page_num;
-                }
-                
-                // Update left sibling
-                *get_internal_node_right_child(left_sibling) = *get_internal_node_child(left_sibling, left_keys - 1);
-                *get_internal_node_num_keys(left_sibling) = left_keys - 1;
-                
-                // Update parent key for left sibling
-                uint32_t new_left_max = get_node_max_key(table->pager, left_sibling);
-                *get_internal_node_key(parent, child_index - 1) = new_left_max;
-                
-                // BUG FIX #4: Mark all modified pages as dirty (node, sibling, parent, borrowed child)
-                mark_page_dirty(table->pager, page_num);
-                mark_page_dirty(table->pager, left_sibling_page_num);
-                mark_page_dirty(table->pager, parent_page_num);
-                if (borrowed_child_node != nullptr) {
-                    mark_page_dirty(table->pager, borrowed_child);
-                }
-                
-                return; // Successfully borrowed
-            }
+
+    // Try to borrow the last child of the left sibling
+    if (has_left) {
+        uint32_t left_page_num = parent_entries.children[index - 1];
+        InternalEntries left = read_internal_entries(pager_get_page(pager, left_page_num));
+        if (left.keys.size() > INTERNAL_NODE_MIN_KEYS) {
+            uint32_t moved_child = left.children.back();
+            entries.keys.insert(entries.keys.begin(), parent_entries.keys[index - 1]);
+            entries.children.insert(entries.children.begin(), moved_child);
+            parent_entries.keys[index - 1] = left.keys.back();
+            left.keys.pop_back();
+            left.children.pop_back();
+            write_internal_entries(pager, page_num, entries);
+            write_internal_entries(pager, left_page_num, left);
+            write_internal_entries(pager, parent_page_num, parent_entries);
+            set_parent(pager, moved_child, page_num);
+            return;
         }
     }
-    
-    // Cannot borrow - must merge with a sibling
-    // Prefer merging with left sibling if it exists
-    if (child_index > 0) {
-        // Merge with left sibling
-        uint32_t left_sibling_page_num = *get_internal_node_child(parent, child_index - 1);
-        void* left_sibling = pager_get_page(table->pager, left_sibling_page_num);
-        uint32_t left_keys = *get_internal_node_num_keys(left_sibling);
-        
-        // Copy all keys and children from current node to left sibling
-        for (uint32_t i = 0; i < num_keys; i++) {
-            *get_internal_node_child(left_sibling, left_keys + 1 + i) = *get_internal_node_child(node, i);
-            *get_internal_node_key(left_sibling, left_keys + i) = *get_internal_node_key(node, i);
-            
-            // Update parent pointers
-            void* child = pager_get_page(table->pager, *get_internal_node_child(node, i));
-            if (child != nullptr) {
-                *get_node_parent(child) = left_sibling_page_num;
-            }
-        }
-        
-        // Copy right child
-        *get_internal_node_child(left_sibling, left_keys + num_keys + 1) = *get_internal_node_right_child(node);
-        void* right_child = pager_get_page(table->pager, *get_internal_node_right_child(node));
-        if (right_child != nullptr) {
-            *get_node_parent(right_child) = left_sibling_page_num;
-        }
-        
-        *get_internal_node_num_keys(left_sibling) = left_keys + num_keys;
-        *get_internal_node_right_child(left_sibling) = *get_internal_node_right_child(node);
-        
-        // CRITICAL FIX: Update left sibling's max key in parent BEFORE shifting
-        // This must be done before we remove entries, while indices are still correct
-        uint32_t new_left_max = get_node_max_key(table->pager, left_sibling);
-        if (child_index > 0) {
-            *get_internal_node_key(parent, child_index - 1) = new_left_max;
-        }
-        
-        // Remove current node's entry from parent
-        for (uint32_t i = child_index; i < num_parent_keys - 1; i++) {
-            *get_internal_node_child(parent, i) = *get_internal_node_child(parent, i + 1);
-            *get_internal_node_key(parent, i) = *get_internal_node_key(parent, i + 1);
-        }
-        
-        if ((uint32_t)child_index == num_parent_keys - 1) {
-            *get_internal_node_child(parent, child_index) = *get_internal_node_right_child(parent);
-        } else {
-            *get_internal_node_child(parent, num_parent_keys - 1) = *get_internal_node_right_child(parent);
-        }
-        
-        *get_internal_node_num_keys(parent) = num_parent_keys - 1;
-        
-        // BUG FIX #4: Mark modified pages as dirty before any potential recursion
-        mark_page_dirty(table->pager, left_sibling_page_num);  // Left sibling was modified
-        mark_page_dirty(table->pager, parent_page_num);  // Parent was modified
-        // Mark all children whose parent pointers were updated
-        for (uint32_t i = 0; i < num_keys; i++) {
-            uint32_t child_page = *get_internal_node_child(node, i);
-            mark_page_dirty(table->pager, child_page);
-        }
-        mark_page_dirty(table->pager, *get_internal_node_right_child(node));
-        
-        // Special case: if parent is root and now empty
-        if (is_node_root(parent) && *get_internal_node_num_keys(parent) == 0) {
-            table->pager->root_page_num = left_sibling_page_num;
-            set_node_root(left_sibling, true);
-            *get_node_parent(left_sibling) = 0;
-            // Safe to free now
-            free_page(table->pager, page_num);
-        } else if (!is_node_root(parent) && *get_internal_node_num_keys(parent) < INTERNAL_NODE_MIN_KEYS) {
-            // CRITICAL: Free BEFORE recursive call
-            free_page(table->pager, page_num);
-            // Recursively handle parent underflow
-            handle_internal_underflow(table, parent_page_num);
-        } else {
-            // No underflow, safe to free
-            free_page(table->pager, page_num);
-        }
-    } else {
-        // Merge with right sibling (we are the leftmost child)
-        uint32_t right_sibling_page_num = *get_internal_node_child(parent, child_index + 1);
-        void* right_sibling = pager_get_page(table->pager, right_sibling_page_num);
-        uint32_t right_keys = *get_internal_node_num_keys(right_sibling);
-        
-        // Copy all keys and children from right sibling to current node
-        for (uint32_t i = 0; i < right_keys; i++) {
-            *get_internal_node_child(node, num_keys + 1 + i) = *get_internal_node_child(right_sibling, i);
-            *get_internal_node_key(node, num_keys + i) = *get_internal_node_key(right_sibling, i);
-            
-            // Update parent pointers
-            void* child = pager_get_page(table->pager, *get_internal_node_child(right_sibling, i));
-            if (child != nullptr) {
-                *get_node_parent(child) = page_num;
-            }
-        }
-        
-        *get_internal_node_child(node, num_keys + right_keys + 1) = *get_internal_node_right_child(right_sibling);
-        void* rc = pager_get_page(table->pager, *get_internal_node_right_child(right_sibling));
-        if (rc != nullptr) {
-            *get_node_parent(rc) = page_num;
-        }
-        
-        *get_internal_node_num_keys(node) = num_keys + right_keys;
-        *get_internal_node_right_child(node) = *get_internal_node_right_child(right_sibling);
-        
-        // CRITICAL FIX: Update current node's max key in parent BEFORE shifting
-        // This must be done before we remove entries, while indices are still correct
-        uint32_t new_max = get_node_max_key(table->pager, node);
-        *get_internal_node_key(parent, child_index) = new_max;
-        
-        // Remove right sibling's entry from parent
-        for (uint32_t i = child_index + 1; i < num_parent_keys - 1; i++) {
-            *get_internal_node_child(parent, i) = *get_internal_node_child(parent, i + 1);
-            *get_internal_node_key(parent, i) = *get_internal_node_key(parent, i + 1);
-        }
-        
-        if (child_index + 1 == num_parent_keys - 1) {
-            *get_internal_node_child(parent, num_parent_keys - 1) = *get_internal_node_right_child(parent);
-        } else {
-            *get_internal_node_child(parent, num_parent_keys - 1) = *get_internal_node_right_child(parent);
-        }
-        
-        *get_internal_node_num_keys(parent) = num_parent_keys - 1;
-        
-        // BUG FIX #4: Mark modified pages as dirty before any potential recursion
-        mark_page_dirty(table->pager, page_num);  // Current node was modified
-        mark_page_dirty(table->pager, parent_page_num);  // Parent was modified
-        // Mark all children whose parent pointers were updated
-        for (uint32_t i = 0; i < right_keys; i++) {
-            uint32_t child_page = *get_internal_node_child(right_sibling, i);
-            mark_page_dirty(table->pager, child_page);
-        }
-        mark_page_dirty(table->pager, *get_internal_node_right_child(right_sibling));
-        
-        // Special case: if parent is root and now empty
-        if (is_node_root(parent) && *get_internal_node_num_keys(parent) == 0) {
-            table->pager->root_page_num = page_num;
-            set_node_root(node, true);
-            *get_node_parent(node) = 0;
-            // Safe to free now
-            free_page(table->pager, right_sibling_page_num);
-        } else if (!is_node_root(parent) && *get_internal_node_num_keys(parent) < INTERNAL_NODE_MIN_KEYS) {
-            // CRITICAL: Free BEFORE recursive call
-            free_page(table->pager, right_sibling_page_num);
-            // Recursively handle parent underflow
-            handle_internal_underflow(table, parent_page_num);
-        } else {
-            // No underflow, safe to free
-            free_page(table->pager, right_sibling_page_num);
-        }
+
+    // Cannot borrow: merge the right one of two neighbours into the left one.
+    // The parent's key between them comes down to separate the two halves.
+    uint32_t left_index = has_left ? index - 1 : index;
+    uint32_t left_page_num = parent_entries.children[left_index];
+    uint32_t right_page_num = parent_entries.children[left_index + 1];
+    InternalEntries merged = read_internal_entries(pager_get_page(pager, left_page_num));
+    InternalEntries right = read_internal_entries(pager_get_page(pager, right_page_num));
+
+    merged.keys.push_back(parent_entries.keys[left_index]);
+    merged.keys.insert(merged.keys.end(), right.keys.begin(), right.keys.end());
+    merged.children.insert(merged.children.end(), right.children.begin(), right.children.end());
+    write_internal_entries(pager, left_page_num, merged);
+    for (uint32_t child_page_num : right.children) {
+        set_parent(pager, child_page_num, left_page_num);
     }
+    free_page(pager, right_page_num);
+
+    parent_entries.keys.erase(parent_entries.keys.begin() + left_index);
+    parent_entries.children.erase(parent_entries.children.begin() + left_index + 1);
+    update_parent_after_merge(table, parent_page_num, parent_entries);
 }
 
 // --- Helper function to print a row  ---
@@ -2213,6 +1599,12 @@ ExecuteResult execute_insert(Statement* statement, Table* table) {
 
     uint32_t num_cells = *get_leaf_node_num_cells(loc.node);
     if (num_cells >= LEAF_NODE_MAX_CELLS) {
+        // A split needs at most one new page per tree level plus a new root. Check first,
+        // so that a full table is refused instead of half-changed.
+        if (table->pager->num_pages + MAX_PAGES_PER_INSERT > TABLE_MAX_PAGES) {
+            delete loc.cursor;
+            return EXECUTE_TABLE_FULL;
+        }
         leaf_node_split_and_insert(loc.cursor, key, row_to_insert);
         delete loc.cursor;
         return EXECUTE_SUCCESS;
@@ -2247,6 +1639,7 @@ ExecuteResult execute_select(Statement* statement, Table* table) {
     uint32_t count = 0;
 
     while(!cursor->end_of_table) {
+        pager_trim(table->pager); // Keep long scans within the cache limit
         void* leaf_node = pager_get_page(table->pager, cursor->page_num);
         if (leaf_node == nullptr) {
             delete cursor;
@@ -2405,10 +1798,13 @@ ExecuteResult execute_range(Statement* statement, Table* table) {
         cout << "Error: Could not create cursor in execute_range" << endl;
         return EXECUTE_PAGE_OUT_OF_BOUNDS;
     }
+    // The start key may fall after the last row of its leaf: carry on to the next leaf
+    cursor->end_of_table = false;
     Row row;
     uint32_t count = 0;
 
     while(!cursor->end_of_table) {
+        pager_trim(table->pager); // Keep long scans within the cache limit
         void* leaf_node = pager_get_page(table->pager, cursor->page_num);
         if (leaf_node == nullptr) {
             delete cursor;
@@ -2484,17 +1880,27 @@ ExecuteResult execute_statement(Statement* statement, Table* table) {
  *   max_key      - Output: maximum key in subtree
  *   depth        - Output: depth of subtree
  *   is_root_call - true if this is the root node
+ *   leaves       - Output: leaf page numbers, left to right
  * Returns: true if valid, false if validation fails
  */
-bool validate_tree_node(Pager* pager, uint32_t page_num, uint32_t* min_key, uint32_t* max_key, int* depth, bool is_root_call) {
+bool validate_tree_node(Pager* pager, uint32_t page_num, uint32_t* min_key, uint32_t* max_key, int* depth, bool is_root_call, vector<uint32_t>& leaves) {
     if (pager == nullptr) {
         cout << "ERROR: Null pager in validate_tree_node" << endl;
         return false;
     }
     
-    void* node = pager_get_page(pager, page_num);
-    if (node == nullptr) {
+    void* page = pager_get_page(pager, page_num);
+    if (page == nullptr) {
         cout << "ERROR: Cannot load page " << page_num << endl;
+        return false;
+    }
+    // Work on a copy, so the cache can be trimmed while checking a large tree
+    vector<char> copy(static_cast<char*>(page), static_cast<char*>(page) + PAGE_SIZE);
+    void* node = copy.data();
+    pager_trim(pager);
+
+    if (is_node_root(node) != is_root_call) {
+        cout << "ERROR: Page " << page_num << " has a wrong root flag" << endl;
         return false;
     }
     
@@ -2529,6 +1935,7 @@ bool validate_tree_node(Pager* pager, uint32_t page_num, uint32_t* min_key, uint
             if (max_key) *max_key = *get_leaf_node_key(node, num_cells - 1);
         }
         
+        leaves.push_back(page_num);
         *depth = 0;
         return true;
         
@@ -2550,16 +1957,23 @@ bool validate_tree_node(Pager* pager, uint32_t page_num, uint32_t* min_key, uint
         // Validate all children and check uniform depth
         int first_child_depth = -1;
         uint32_t prev_max = 0;
+        uint32_t first_min = 0;
         
         for (uint32_t i = 0; i <= num_keys; i++) {
             uint32_t child_page_num = (i == num_keys) ? 
                 *get_internal_node_right_child(node) : 
                 *get_internal_node_child(node, i);
             
+            void* child = pager_get_page(pager, child_page_num);
+            if (child == nullptr || *get_node_parent(child) != page_num) {
+                cout << "ERROR: Page " << child_page_num << " does not point back to its parent " << page_num << endl;
+                return false;
+            }
+
             uint32_t child_min, child_max;
             int child_depth;
             
-            if (!validate_tree_node(pager, child_page_num, &child_min, &child_max, &child_depth, false)) {
+            if (!validate_tree_node(pager, child_page_num, &child_min, &child_max, &child_depth, false, leaves)) {
                 return false;
             }
             
@@ -2571,13 +1985,17 @@ bool validate_tree_node(Pager* pager, uint32_t page_num, uint32_t* min_key, uint
                 return false;
             }
             
-            // Check keys are sorted relative to children
-            if (i > 0 && child_min <= prev_max) {
+            // Check keys are sorted relative to children. A child at or below the previous
+            // key would hold rows that a search never reaches.
+            if (i > 0 && (child_min <= prev_max || child_min <= *get_internal_node_key(node, i - 1))) {
                 cout << "ERROR: Internal page " << page_num << " has overlapping child ranges" << endl;
                 return false;
             }
             
             prev_max = child_max;
+            if (i == 0) {
+                first_min = child_min;
+            }
             
             // For non-rightmost children, verify the key separator
             if (i < num_keys) {
@@ -2589,7 +2007,7 @@ bool validate_tree_node(Pager* pager, uint32_t page_num, uint32_t* min_key, uint
             }
         }
         
-        if (min_key) *min_key = prev_max; // Will be set by first child
+        if (min_key) *min_key = first_min;
         if (max_key) *max_key = prev_max;
         *depth = first_child_depth + 1;
         return true;
@@ -2620,8 +2038,20 @@ void validate_tree(Table* table) {
     // Validate tree structure
     uint32_t min_key, max_key;
     int depth;
+    vector<uint32_t> leaves;
     
-    bool valid = validate_tree_node(table->pager, table->pager->root_page_num, &min_key, &max_key, &depth, true);
+    bool valid = validate_tree_node(table->pager, table->pager->root_page_num, &min_key, &max_key, &depth, true, leaves);
+
+    // The leaf chain used by select and range must visit the same leaves in order
+    for (size_t i = 0; valid && i < leaves.size(); i++) {
+        uint32_t next = *get_leaf_node_next_leaf(pager_get_page(table->pager, leaves[i]));
+        uint32_t expected = i + 1 < leaves.size() ? leaves[i + 1] : 0;
+        if (next != expected) {
+            cout << "ERROR: Leaf page " << leaves[i] << " links to " << next << " instead of " << expected << endl;
+            valid = false;
+        }
+        pager_trim(table->pager);
+    }
     
     if (valid) {
         cout << "Tree structure is valid! Depth: " << depth << endl;
@@ -2765,8 +2195,12 @@ int main(int argc, char* argv[]) {
     cout << "Enhanced SQLite Clone - Commands: .exit | .btree | .validate" << endl;
 
     while (true) {
+        pager_trim(table->pager); // Safe point: no page pointers are held here
         print_prompt();
         read_input(input_buffer);
+        if (cin.eof() && input_buffer->buffer.empty()) {
+            input_buffer->buffer = ".exit"; // Input ended: save and stop
+        }
 
         if (input_buffer->buffer.empty()) {
             continue;

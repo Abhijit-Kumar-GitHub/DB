@@ -1,14 +1,14 @@
 /**
  * db.hpp - B-Tree Database Header
  * 
- * Data structures, constants, and function prototypes for a production-grade
- * B-Tree database engine.
+ * Data structures, constants, and function prototypes for a B-Tree
+ * database engine.
  * 
  * ARCHITECTURE:
  * - Fixed-size pages (4096 bytes) with binary file format
  * - Leaf nodes: store key-value pairs (max 13 cells)
  * - Internal nodes: store child pointers and separator keys (max 510 keys)
- * - LRU cache: fixed 100-page cache with O(1) operations
+ * - LRU cache: 100 pages, trimmed between commands
  * - Persistent freelist: linked list stored in freed pages
  * 
  * KEY STRUCTURES:
@@ -77,6 +77,7 @@ typedef struct {
 // Table Structure constants
 #define PAGE_SIZE 4096                      // Standard 4KB page size (matches OS page size)
 #define TABLE_MAX_PAGES 100000              // Max pages (supports ~400MB databases)
+#define MAX_PAGES_PER_INSERT 32             // More than any insert needs (one per tree level)
 #define ID_SIZE sizeof(uint32_t)            // 4 bytes
 #define USERNAME_SIZE COLUMN_USERNAME_SIZE  // 32 bytes
 #define EMAIL_SIZE COLUMN_EMAIL_SIZE        // 255 bytes
@@ -96,7 +97,10 @@ typedef struct {
   uint32_t free_head;                                       // Head of freelist (0 = no free pages)
   
   // LRU Cache Implementation (fixed size for memory safety)
-#define PAGER_CACHE_SIZE 100                                // Max 100 pages in memory (400KB)
+// Limit between commands; the ArborDB_tiny test build overrides it
+#ifndef PAGER_CACHE_SIZE
+#define PAGER_CACHE_SIZE 100                                // 100 pages in memory (400KB)
+#endif
   std::map<uint32_t, void*> page_cache;                     // Maps page_num -> page data
   std::list<uint32_t> lru_list;                             // LRU order (front = MRU, back = LRU)
   std::map<uint32_t, std::list<uint32_t>::iterator> lru_map; // Maps page_num -> position in lru_list
@@ -192,7 +196,10 @@ typedef enum { NODE_INTERNAL, NODE_LEAF } NodeType;
 #define INTERNAL_NODE_CHILD_SIZE sizeof(uint32_t)        // 4 bytes per child pointer
 #define INTERNAL_NODE_CELL_SIZE (INTERNAL_NODE_CHILD_SIZE + INTERNAL_NODE_KEY_SIZE)  // 8 bytes per cell
 #define INTERNAL_NODE_SPACE_FOR_CELLS (PAGE_SIZE - INTERNAL_NODE_HEADER_SIZE)        // 4082 bytes for cells
+// The ArborDB_tiny test build overrides this to get deep trees from few rows
+#ifndef INTERNAL_NODE_MAX_KEYS
 #define INTERNAL_NODE_MAX_KEYS (INTERNAL_NODE_SPACE_FOR_CELLS / INTERNAL_NODE_CELL_SIZE)  // 510 keys max
+#endif
 #define INTERNAL_NODE_MIN_KEYS (INTERNAL_NODE_MAX_KEYS / 2)  // 255 keys minimum (50% fill factor)
 
 // --- Function Prototypes ---
@@ -215,6 +222,7 @@ void deserialize_row(void* source, Row* destination);
 // Pager functions
 Pager* pager_open(const std::string& filename);
 void* pager_get_page(Pager* pager, uint32_t page_num);
+void pager_trim(Pager* pager);
 PagerResult pager_flush(Pager* pager, uint32_t page_num);
 uint32_t get_unused_page_num(Pager* pager);
 void free_page(Pager* pager, uint32_t page_num);
@@ -247,12 +255,13 @@ Cursor* table_start(Table* table);
 Cursor* table_find(Table* table, uint32_t key);
 Cursor* leaf_node_find(Table* table, uint32_t page_num, uint32_t key);
 void leaf_node_insert(Cursor* cursor, uint32_t key, Row* value);
-void create_new_root(Table* table, uint32_t right_child_page_num);
+void create_new_root(Table* table, uint32_t separator, uint32_t right_child_page_num);
+void insert_into_parent(Table* table, uint32_t left_page_num, uint32_t separator, uint32_t right_page_num);
+int32_t find_child_index_in_parent(void* parent, uint32_t child_page_num);
 void leaf_node_split_and_insert(Cursor* cursor, uint32_t key, Row* value);
 void leaf_node_delete(Cursor* cursor);
 void handle_leaf_underflow(Table* table, uint32_t page_num);
 void handle_internal_underflow(Table* table, uint32_t page_num);
-void update_internal_node_key(void* node, uint32_t old_max, uint32_t new_max);
 
 // Executor functions
 ExecuteResult execute_statement(Statement* statement, Table* table);
@@ -273,6 +282,6 @@ void print_node(Pager* pager, uint32_t page_num, uint32_t indent_level);
 
 // Validation functions
 void validate_tree(Table* table);
-bool validate_tree_node(Pager* pager, uint32_t page_num, uint32_t* min_key, uint32_t* max_key, int* depth, bool is_root_call);
+bool validate_tree_node(Pager* pager, uint32_t page_num, uint32_t* min_key, uint32_t* max_key, int* depth, bool is_root_call, std::vector<uint32_t>& leaves);
 
 #endif //DB_HPP
