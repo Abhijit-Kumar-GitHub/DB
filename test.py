@@ -88,16 +88,16 @@ class TestRunner:
             if should_validate:
                 if "Tree structure is valid!" not in output:
                     passed = False
-                    errors.append("❌ Tree validation failed")
+                    errors.append("Tree validation failed")
                 if "Tree validation FAILED" in output:
                     passed = False
-                    errors.append("❌ Tree has structural errors")
+                    errors.append("Tree has structural errors")
             
             # Check expected row count
             if expected_rows is not None:
                 if f"Total rows: {expected_rows}" not in output:
                     passed = False
-                    errors.append(f"❌ Expected {expected_rows} rows, got different count")
+                    errors.append(f"Expected {expected_rows} rows, got different count")
             
             # Check tree height
             if max_height is not None:
@@ -107,7 +107,7 @@ class TestRunner:
                         actual_height = int(match.group(1))
                         if actual_height > max_height:
                             passed = False
-                            errors.append(f"❌ Tree height {actual_height} exceeds max {max_height}")
+                            errors.append(f"Tree height {actual_height} exceeds max {max_height}")
             
             # Check for runtime errors
             if "Error:" in output and "Error reading input" not in output:
@@ -115,13 +115,13 @@ class TestRunner:
                 # Only fail if custom_check doesn't handle it
                 if custom_check is None:
                     passed = False
-                    errors.append("❌ Runtime error detected")
+                    errors.append("Runtime error detected")
             
             # Run custom validation if provided
             if custom_check is not None:
                 if not custom_check(output):
                     passed = False
-                    errors.append("❌ Custom check failed")
+                    errors.append("Custom check failed")
             
             # Update counters
             if passed:
@@ -194,7 +194,7 @@ class TestRunner:
             print("🎉 ALL TESTS PASSED!")
             return 0
         else:
-            print(f"⚠️  {self.tests_failed} test(s) failed")
+            print(f"{self.tests_failed} test(s) failed")
             return 1
 
 
@@ -805,11 +805,11 @@ def main():
     
     # Additional statistics
     print("\nTest Breakdown:")
-    print("  • Core Functionality:  12 tests")
-    print("  • Edge Cases:          10 tests")
-    print("  • Freelist:             3 tests")
-    print("  • Stress Tests:         6 tests")
-    print("  • Total:               31 tests")
+    print("  Core Functionality:  12 tests")
+    print("  Edge Cases:          10 tests")
+    print("  Freelist:             3 tests")
+    print("  Stress Tests:         6 tests")
+    print("  Total:               31 tests")
     
     sys.exit(exit_code)
 
